@@ -1,0 +1,2 @@
+# yuta
+Yuta Programming Language
