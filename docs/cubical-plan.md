@@ -1,6 +1,8 @@
 # Plan: full cubical types (dependent on terms)
 
-Status: planning. No compiler change yet. Each stage must keep
+Status: Stage A, step 1 done (named-constant index `El N`, tests
+`el`, `el_mismatch`). Term-level normalisation and unknown-name checks
+are still open. Each stage must keep
 `make test` green and add its own test under `tests/`.
 
 ## What exists today (src/yuta.c)
@@ -20,6 +22,11 @@ Status: planning. No compiler change yet. Each stage must keep
   on types.
 
 ## Stage A: types indexed by terms
+
+Done (step 1): `TY_EL` with a constant name as index; `El N` in
+signatures; unify/pretty/occurs/shareable/schemeVarsEq handle it.
+Not yet: the name is not checked to be a declared Nat constant; the
+index is compared by name, not by normal form.
 
 Goal: `Ty` may depend on a closed `Core` term, e.g. `El (N)` where
 `N : Nat`, so that `Vec A n` and `a ≡ b` are expressible.

@@ -1,0 +1,7 @@
+-- tests/el-check.yu -- stage A (types indexed by named constants):
+-- El N and El N unify; the program prints 'Y'.
+theory ElCheck is
+  keep : El N -> El N = id;
+  s0 : 1 -> outlet[stdout] = stdout ∘ tt;
+  s1 : 1 -> outlet[stdout] = put ∘ <s0, hex|59| ∘ unit>;
+main is s1

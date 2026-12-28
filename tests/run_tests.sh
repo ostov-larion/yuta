@@ -86,6 +86,15 @@ main is x
 YUEOF
 must_fail mismatch "$TMP/mismatch.yu"
 
+run_prog el tests/el-check.yu "Y"
+
+cat > "$TMP/el_mismatch.yu" <<'YUEOF'
+theory Bad is
+  bad : El N -> El M = id;
+main is bad
+YUEOF
+must_fail el_mismatch "$TMP/el_mismatch.yu"
+
 echo "----"
 echo "passed: $PASS  failed: $FAIL"
 [ $FAIL -eq 0 ]

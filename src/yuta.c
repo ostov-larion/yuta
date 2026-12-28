@@ -49,7 +49,8 @@ static void warn_at(const char *file,int line,int col,const char *fmt,...){
 
 /* ------------------------------------------------------------ type objects */
 enum { TY_VAR, TY_UNIT, TY_EMPTY, TY_INTERVAL, TY_PROD, TY_SUM, TY_ARROW,
-       TY_BITS, TY_INLET, TY_OUTLET, TY_PATH, TY_PI, TY_NATSORT, TY_TAGSORT };
+       TY_BITS, TY_INLET, TY_OUTLET, TY_PATH, TY_PI, TY_NATSORT, TY_TAGSORT,
+       TY_EL /* type indexed by a named Nat-sorted constant (stage A) */ };
 typedef struct Ty Ty; typedef struct TyVar TyVar; typedef struct NatVar NatVar; typedef struct TagVar TagVar;
 typedef struct NatExpr NatExpr; typedef struct TagExpr TagExpr;
 struct TyVar { int id; int rigid; Ty *link; char *name; };
@@ -62,6 +63,7 @@ struct TagExpr { int kind; char *lit; TagVar *var; };
 struct Ty {
   int kind; TyVar *var; Ty *a,*b; NatExpr *nat; TagExpr *tag;
   Ty *binderTy; NatVar *piNat; TagVar *piTag; Ty *body; /* TY_PI */
+  char *elName; /* TY_EL: name of the indexing constant */
 };
 static int g_nextTyVar=1, g_nextNatVar=1, g_nextTagVar=1;
 static TyVar *newTyVar(const char *name,int rigid){ TyVar *v=xmalloc(sizeof *v); memset(v,0,sizeof *v); v->id=g_nextTyVar++; v->rigid=rigid; v->name=xstrdup(name?name:""); return v; }
@@ -82,6 +84,7 @@ static Ty *tyUnit(void){ return mkTy(TY_UNIT); }
 static Ty *tyEmpty(void){ return mkTy(TY_EMPTY); }
 static Ty *tyInterval(void){ return mkTy(TY_INTERVAL); }
 static Ty *tyNatSort(void){ return mkTy(TY_NATSORT); }
+static Ty *tyEl(const char *name){ Ty *t=mkTy(TY_EL); t->elName=xstrdup(name); return t; }
 static Ty *tyTagSort(void){ return mkTy(TY_TAGSORT); }
 
 static Ty *resolveTy(Ty *t){ int guard=0; while(t && t->kind==TY_VAR && t->var->link){ if(++guard>100000) break; t=t->var->link; } return t; }
@@ -284,6 +287,7 @@ static int unifyTyInner(Ty *a,Ty *b){
   if(a->kind!=b->kind) return 0;
   switch(a->kind){
    case TY_UNIT: case TY_EMPTY: case TY_INTERVAL: case TY_NATSORT: case TY_TAGSORT: return 1;
+   case TY_EL: return strcmp(a->elName,b->elName)==0;
    case TY_PROD: case TY_SUM: case TY_ARROW: return unifyTyInner(a->a,b->a)&&unifyTyInner(a->b,b->b);
    case TY_PATH: return unifyTyInner(a->a,b->a);
    case TY_BITS: return unifyNat(a->nat,b->nat);
@@ -320,6 +324,7 @@ static void prettyTy(StrBuf *b,Ty *t){
    case TY_INTERVAL: sb_adds(b,"I"); return;
    case TY_NATSORT: sb_adds(b,"nat"); return;
    case TY_TAGSORT: sb_adds(b,"tag"); return;
+   case TY_EL: sb_adds(b,"El["); sb_adds(b,t->elName); sb_adds(b,"]"); return;
    case TY_PROD: sb_adds(b,"("); prettyTy(b,t->a); sb_adds(b," * "); prettyTy(b,t->b); sb_adds(b,")"); return;
    case TY_SUM: sb_adds(b,"("); prettyTy(b,t->a); sb_adds(b," + "); prettyTy(b,t->b); sb_adds(b,")"); return;
    case TY_ARROW: sb_adds(b,"("); prettyTy(b,t->a); sb_adds(b," -> "); prettyTy(b,t->b); sb_adds(b,")"); return;
@@ -337,7 +342,7 @@ static char *tyToString(Ty *t){ StrBuf b; sb_init(&b); prettyTy(&b,t); return b.
 static int shareableTy(Ty *t){
   t=resolveTy(t); if(!t) return 1;
   switch(t->kind){
-   case TY_UNIT: case TY_EMPTY: case TY_INTERVAL: case TY_BITS: case TY_NATSORT: case TY_TAGSORT: case TY_VAR: return 1;
+   case TY_UNIT: case TY_EMPTY: case TY_INTERVAL: case TY_BITS: case TY_NATSORT: case TY_TAGSORT: case TY_VAR: case TY_EL: return 1;
    case TY_INLET: case TY_OUTLET: return 0;
    case TY_PROD: case TY_SUM: return shareableTy(t->a)&&shareableTy(t->b);
    case TY_PATH: return shareableTy(t->a);
@@ -371,7 +376,7 @@ static Expr *mkMixE(const char *pat,Expr **args,int nargs,int line,int col){ Exp
 
 /* type AST */
 enum { TA_VAR, TA_UNIT, TA_EMPTY, TA_INTERVAL, TA_PROD, TA_SUM, TA_ARROW, TA_BITS,
-       TA_INLET, TA_OUTLET, TA_PATH, TA_PI, TA_HOLE, TA_SORT };
+       TA_INLET, TA_OUTLET, TA_PATH, TA_PI, TA_HOLE, TA_SORT, TA_EL };
 enum { NKAST_LIT, NKAST_VAR, NKAST_ADD, NKAST_MUL };
 typedef struct NatAST NatAST;
 struct NatAST { int kind; long long lit; char *name; NatAST *a,*b; };
@@ -775,6 +780,7 @@ static TypeAST *parseTypeAtom(void){
       scRestore(sv);
     }
     if(strcmp(id,"Path")==0){ TypeAST *r=mkTAST(TA_PATH); r->a=parseTypeAtom(); return r; }
+    if(strcmp(id,"El")==0){ TypeAST *r=mkTAST(TA_EL); scSkipWs(); r->name=scReadIdentRun(); return r; }
     if(strcmp(id,"I")==0) return mkTAST(TA_INTERVAL);
     TypeAST *r=mkTAST(TA_VAR); r->name=id; return r;
   }
@@ -1226,6 +1232,7 @@ static Ty *convertTypeBind(TypeAST *t,int line,int col){
      (void)pi;
      return pi; }
    case TA_SORT: return tyNatSort();
+   case TA_EL: return tyEl(t->name);
    default: die_at(g_filename,line,col,"internal: bad type AST"); return NULL;
   }
 }
@@ -1259,6 +1266,7 @@ static int schemeVarsEq(Ty *a,Ty *b,PtrMap *tm,PtrMap *nm,PtrMap *gm){
    case TY_VAR: { void *d=mapGet(tm,a->var); if(d) return d==b->var; mapPut(tm,a->var,b->var); return 1; }
    case TY_PROD: case TY_SUM: case TY_ARROW: return schemeVarsEq(a->a,b->a,tm,nm,gm)&&schemeVarsEq(a->b,b->b,tm,nm,gm);
    case TY_PATH: return schemeVarsEq(a->a,b->a,tm,nm,gm);
+   case TY_EL: return strcmp(a->elName,b->elName)==0;
    case TY_BITS: {
      Aff x=affineOf(a->nat), y=affineOf(b->nat);
      if(x.konst!=y.konst||x.n!=y.n) return 0;
