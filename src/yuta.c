@@ -476,7 +476,8 @@ static int shareableTy(Ty *t){
 }
 
 /* ------------------------------------------------------------- surface AST */
-enum { SA_NAME, SA_LAM, SA_APP, SA_PAIR, SA_CASE, SA_COMP, SA_LIT, SA_ASM, SA_BITSCONST, SA_MIXFIX, SA_PATHLAM, SA_TYPE };
+enum { SA_NAME, SA_LAM, SA_APP, SA_PAIR, SA_CASE, SA_COMP, SA_LIT, SA_ASM, SA_BITSCONST, SA_MIXFIX, SA_PATHLAM, SA_TYPE,
+       SA_TYFORM /* typrod/tysum/tyarrow <A, B>: a type value built from two type values */ };
 typedef struct Pattern Pattern;
 struct Pattern { int isPair; char *name; Pattern *l,*r; };
 typedef struct Expr Expr;
@@ -1071,6 +1072,24 @@ static Expr *parseFactor(void){
       scExpectChar(')',"')' after type(...)");
       Expr *te=mkExpr(SA_TYPE,line,col); te->typeAst=ta; return te;
     }
+    /* typrod <A, B>, tysum <A, B>, tyarrow <A, B>: type values built
+       compositionally from two type values (so that a universe path body
+       can depend on its interval variable).  These are language forms,
+       not library combinators: they are resolved entirely ahead of time
+       and have no runtime representation. */
+    if(strcmp(id,"typrod")==0||strcmp(id,"tysum")==0||strcmp(id,"tyarrow")==0){
+      if(scCur()!='<')
+        DIE(line,col,"'%s' is a type former and needs two type values: %s <A, B>",id,id);
+      scAdv(); g_depth++; scSkipWs();
+      int savedStops=g_nStops; g_nStops=0;
+      Expr *ta=parseChain(); scSkipWs();
+      scExpectChar(',',"',' between the two type values of a type former");
+      scSkipWs();
+      Expr *tb=parseChain(); scSkipWs();
+      g_nStops=savedStops; g_depth--;
+      scExpectChar('>',"'>' closing a type former");
+      Expr *te=mkExpr(SA_TYFORM,line,col); te->name=id; te->a=ta; te->b=tb; return te;
+    }
     scRestore(typeSv);
   }
   if(c=='('){
@@ -1246,6 +1265,8 @@ static void parseDefsInto(RawDef **defs,int *n,int *cap,int isElab){
       continue;
     }
     char *nm=scReadDeclPattern();
+    if(strcmp(nm,"typrod")==0||strcmp(nm,"tysum")==0||strcmp(nm,"tyarrow")==0)
+      DIE(line,col,"'%s' is a built-in type former and cannot be redefined; write %s <A, B> for a type value",nm,nm);
     scRegisterPattern(nm);
     scSkipWsAll(); scExpectChar(':',"':' after definition name"); scSkipWsAll();
     TypeAST *ty=parseType();
@@ -1685,25 +1706,6 @@ static Core *makeTypeValue(Ty *t,int line,int col){
 static Ty *typeValueOfCore(Core *e,int *ok);
 static Core *reducePathApplication(Core *e);
 static int coreOccursBinder(Core *e,int bid);
-/* Cubical type formers are CCC library combinators (typrod/tysum/tyarrow)
-   that build type values compositionally, so that the body of a universe
-   path can depend on the interval variable: `<i> typrod <p @ i, type(bits[8])>`.
-   Like `transport`, they are recognised by name and theory; they have no
-   runtime representation and must be reduced inside a cubical path. */
-static int cccTypeFormerKind(Core *e){
-  if(!e||e->kind!=C_CONST) return 0;
-  const char *name=e->symName;
-  if(e->symIdx>=0&&e->symIdx<g_nSyms){
-    Symbol *s=&g_syms[e->symIdx];
-    if(!s->theory||strcmp(s->theory,"CCC")!=0) return 0;
-    name=s->name;
-  } else return 0;
-  if(!name) return 0;
-  if(strcmp(name,"typrod")==0) return C_TYPROD;
-  if(strcmp(name,"tysum")==0) return C_TYSUM;
-  if(strcmp(name,"tyarrow")==0) return C_TYARROW;
-  return 0;
-}
 static int isTypeValueKind(int kind){ return kind==C_TYPE||kind==C_TYPROD||kind==C_TYSUM||kind==C_TYARROW; }
 
 /* Normalization is deliberately only for closed, point-free index terms.
@@ -1757,9 +1759,6 @@ static Core *normCoreFuel(Core *e,int fuel){
        Core *lamX=indexSimpleLam(bx,lamY,e);
        return normCoreFuel(lamX,fuel);
      }
-     { int tk=cccTypeFormerKind(f);
-       if(tk&&x->kind==C_PAIR)
-         return normCoreFuel(coreBinary(tk,normCoreFuel(x->a,fuel),normCoreFuel(x->b,fuel),e),fuel); }
      return coreBinary(C_APP,f,x,e);
    }
    case C_TYPROD: case C_TYSUM: case C_TYARROW:
@@ -2047,6 +2046,9 @@ static Expr *expandExpr(Expr *e){
      r->args=xmalloc(sizeof(Expr*)*(size_t)(e->nargs>0?e->nargs:1));
      for(int i=0;i<e->nargs;i++) r->args[i]=expandExpr(e->args[i]);
      return r; }
+   case SA_TYFORM: {
+     Expr *r=mkExpr(SA_TYFORM,e->line,e->col); r->name=e->name;
+     r->a=expandExpr(e->a); r->b=expandExpr(e->b); return r; }
   }
   return e;
 }
@@ -2141,6 +2143,7 @@ static int peekMode(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
      return morphOk?SM_MORPH:SM_VALUE; }
    case SA_BITSCONST: return SM_CONST;
    case SA_TYPE: return SM_VALUE;
+   case SA_TYFORM: return SM_VALUE;
    case SA_ASM: { Ty *hr=hint?resolveTy(hint):NULL; return (hr&&hr->kind==TY_ARROW)?SM_VALUE:SM_MORPH; }
    case SA_PAIR: return SM_MORPH;
    case SA_CASE: { Ty *cr=ctx?resolveTy(ctx):NULL; return (!cr||cr->kind==TY_SUM||cr->kind==TY_VAR)?SM_MORPH:SM_VALUE; }
@@ -2170,7 +2173,7 @@ static Ty *peekRes(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
      int morphOk=headCompat(Tr->a,ctx,0)&&(!hint||headCompat(Tr->b,hint,0));
      return morphOk?Tr->b:T; }
    case SA_BITSCONST: return mkBitsLit(e->bitsN);
-   case SA_TYPE: return tyUniverse();
+   case SA_TYPE: case SA_TYFORM: return tyUniverse();
    case SA_ASM: return hint?hint:mkBin(TY_ARROW,mkVarTy(newTyVar("A",0)),mkVarTy(newTyVar("B",0)));
    case SA_PAIR: {
      Ty *ha=NULL,*hb=NULL; Ty *hr=hint?resolveTy(hint):NULL;
@@ -2244,6 +2247,13 @@ static Ty *synthSurf(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
      TypeAST *ta=expandAliasesTop(e->typeAst,e->line,e->col);
      e->typeValue=convertTypeAt(ta,e->line,e->col); e->mode=SM_VALUE; res=tyUniverse(); break;
    }
+   case SA_TYFORM: {
+     /* A type value built from two type values.  Operands are values of
+        type U: type(...), another type former, or a path in U applied to
+        an interval point.  The result is a compile-time value of type U. */
+     synthSurf(e->a,ctx,tyUniverse(),elabCtx);
+     synthSurf(e->b,ctx,tyUniverse(),elabCtx);
+     e->mode=SM_VALUE; res=tyUniverse(); break; }
    case SA_BITSCONST: e->mode=SM_CONST; res=mkBitsLit(e->bitsN); break;
    case SA_ASM: {
      Ty *hr=hint?resolveTy(hint):NULL;
@@ -2511,6 +2521,15 @@ static Core *desugarValue(Expr *e){
   if(e->kind==SA_NAME){ Core *c=mkCore(C_CONST,e->line,e->col); c->symIdx=e->symIdx; c->symName=xstrdup(e->name); return finCore(c,e); }
   if(e->kind==SA_BITSCONST){ Core *c=mkCore(C_BITSCONST,e->line,e->col); c->bitsN=e->bitsN; c->bitsW=e->bitsW; return finCore(c,e); }
   if(e->kind==SA_TYPE) return finCore(makeTypeValue(e->typeValue,e->line,e->col),e);
+  if(e->kind==SA_TYFORM){
+    int kind=0;
+    if(strcmp(e->name,"typrod")==0) kind=C_TYPROD;
+    else if(strcmp(e->name,"tysum")==0) kind=C_TYSUM;
+    else kind=C_TYARROW;
+    Core *t=mkCore(kind,e->line,e->col);
+    t->a=desugarValue(e->a); t->b=desugarValue(e->b); t->type=tyUniverse();
+    return finCore(t,e);
+  }
   return desugarFun(e);
 }
 static Core *desugarFun(Expr *e){
@@ -2529,7 +2548,7 @@ static Core *desugarFun(Expr *e){
      if(isIntervalEndpoint(e->name)){ r=mkCore(strcmp(e->name,"i0")==0?C_I0:C_I1,e->line,e->col); break; }
      Core *c=mkCore(C_CONST,e->line,e->col); c->symIdx=e->symIdx; c->symName=xstrdup(e->name); r=c; break; }
    case SA_BITSCONST: { Core *c=mkCore(C_BITSCONST,e->line,e->col); c->bitsN=e->bitsN; c->bitsW=e->bitsW; r=c; break; }
-   case SA_TYPE: { int bid=newBinder("%ctx"); r=mkLamWith(bid,desugarValue(e),e); break; }
+   case SA_TYPE: case SA_TYFORM: { int bid=newBinder("%ctx"); r=mkLamWith(bid,desugarValue(e),e); break; }
    case SA_ASM: { Core *c=mkCore(C_ASM,e->line,e->col); c->asmText=xstrdup(e->asmText?e->asmText:""); r=c; break; }
    case SA_COMP: {
      if(isReflApp(e)){ r=desugarRefl(e); break; }
@@ -2735,6 +2754,12 @@ static Ty *synthCore(Core *e){
    case C_UNIT: r=tyUnit(); break;
    case C_I0: case C_I1: r=tyInterval(); break;
    case C_TYPE: r=tyUniverse(); break;
+   case C_TYPROD: case C_TYSUM: case C_TYARROW: {
+     /* A structural type value: both operands are type values (of type U). */
+     Ty *ta=synthCore(e->a), *tb=synthCore(e->b);
+     unifyOrDie(ta,tyUniverse(),e->a,"type former argument");
+     unifyOrDie(tb,tyUniverse(),e->b,"type former argument");
+     r=tyUniverse(); break; }
    case C_LAM: r=synthLam(e); break;
    case C_PATHLAM: {
      if(e->type){ checkPathLam(e,e->type); r=e->type; }
@@ -3338,8 +3363,6 @@ static void compileCoreRaw(Core *e,SlotEnt *slots,int nslots){
    case C_ASM: ensureAsm(e); emit(" call __yuta_imm\n.dw %s\n",e->asmDataLabel); return;
    case C_LAM: compileLamCreation(e,slots,nslots); return;
    case C_CONST:
-     if(cccTypeFormerKind(e))
-       DIE(e->line,e->col,"cannot emit a type former at runtime: typrod/tysum/tyarrow are compile-time only and must be reduced inside a cubical path");
      emit(" call __yuta_imm\n.dw %s\n",cellLabel(e->symIdx));
      emit(" call __yuta_wordidx\n.dw 0\n"); /* acc = [cell] */
      return;

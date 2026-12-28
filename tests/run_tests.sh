@@ -175,9 +175,21 @@ YUEOF
 must_fail struct_opaque_leaf "$TMP/struct_opaque_leaf.yu" "universe path body must compute to a type"
 
 cat > "$TMP/type_former_runtime.yu" <<'YUEOF'
-main is typrod ∘ <type(bits[8]), type(bits[8])>
+main is typrod <type(bits[8]), type(bits[8])>
 YUEOF
 must_fail type_former_runtime "$TMP/type_former_runtime.yu" "compile-time only"
+
+cat > "$TMP/type_former_arity.yu" <<'YUEOF'
+main is typrod
+YUEOF
+must_fail type_former_arity "$TMP/type_former_arity.yu" "needs two type values"
+
+cat > "$TMP/type_former_redefined.yu" <<'YUEOF'
+theory Bad is
+  typrod : bits[8] -> bits[8] = id;
+main is tt
+YUEOF
+must_fail type_former_redefined "$TMP/type_former_redefined.yu" "built-in type former"
 
 cat > "$TMP/universe_value_runtime.yu" <<'YUEOF'
 theory UV is

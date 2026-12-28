@@ -149,9 +149,10 @@ r : Path bits[8] a a = refl a;     -- reflexive (term) path
 
 A path type whose carrier is `U` is a *universe path*: a family of
 types over the interval.  Its body must compute to a type at both
-endpoints.  Types are built from the `type(...)` literal and the
-structural type formers `typrod`, `tysum`, `tyarrow` (declared in
-`lib/ccc.yu` as `U * U -> U`), so the family may depend on `i`:
+endpoints.  Type values are built from the built-in `type(...)` literal
+and the built-in type formers `typrod <A, B>`, `tysum <A, B>`,
+`tyarrow <A, B>` (type values of type `U`, taking two type values), so
+the family may depend on `i`:
 
 ```text
   q : Path U bits[8] bits[8] = refl;
@@ -167,8 +168,12 @@ structural family, in which case transport is built componentwise —
 through products (`<tA ∘ fst, tB ∘ snd>`), sums (case on the tag,
 re-inject with `inl`/`inr`) and function types (contravariantly in the
 domain) — and follows nested universe paths.  Type values are strictly
-compile-time: they are erased before code generation, and trying to
-emit one (or a type former) is an error, never a silent unit.
+compile-time: `typrod`/`tysum`/`tyarrow` are language forms, not library
+combinators — there is no library declaration, no runtime cell and no
+`asm` body for them; they are resolved entirely ahead of time, erased
+before code generation, and trying to emit one is an error, never a
+silent unit.  The three names are reserved and cannot be
+redefined as combinators.
 
 `make test` covers the structural transport paths in
 `tests/transport-struct-*-check.yu`.
@@ -199,7 +204,7 @@ replaced by a fresh number, for generating unique local labels
 
 | file | contents |
 |---|---|
-| `lib/ccc.yu`, `lib/ccc-x86_64.yu` | bicartesian-closed combinators (`id fst snd inl inr case apply curry fix unit void transport cases` …) and the compile-time type formers `typrod tysum tyarrow`, theory + ASM implementations |
+| `lib/ccc.yu`, `lib/ccc-x86_64.yu` | bicartesian-closed combinators (`id fst snd inl inr case apply curry fix unit void transport cases` …), theory + ASM implementations |
 | `lib/bits.yu`, `lib/bits-x86_64.yu` | `bits[n]` arithmetic, shifts, concat, byte extraction, size-as-value helpers |
 | `lib/io.yu`, `lib/io-x86_64.yu` | `get`, `put`, `stdin`, `stdout`, `stderr` on `inlet`/`outlet` |
 | `lib/elaborates.yu` | `utf-8`, `hex`, `rat` literal elaborations |
@@ -208,11 +213,11 @@ Primitive combinators in an `impl` layer reduce to `asm|...|` strings
 (e.g. `inr` builds a `[tag=1, payload]` block). The compiler core only
 provides: a scannerless parser, elaborate folding, the point-free
 checker, acyclicity/affine/reachability checks, cubical normalisation
-(the CCC identities `id`/`fst`/`snd`/`apply`/`curry`, `transport` and
-the type formers `typrod`/`tysum`/`tyarrow` are recognised by name so
-that paths reduce away), and printing of the architecture-neutral
-assembly skeleton between the backend library's `header`/`footer`
-layers.
+(the CCC identities `id`/`fst`/`snd`/`apply`/`curry` and `transport` are
+recognised by name so that paths reduce away; type values come from the
+built-in forms `type(...)`/`typrod`/`tysum`/`tyarrow` and never reach
+the backend), and printing of the architecture-neutral assembly skeleton
+between the backend library's `header`/`footer` layers.
 
 **Representation — there is no runtime.** `bits[n]` values are plain
 machine integers in registers/stack slots, always masked to n bits

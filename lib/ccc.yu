@@ -15,13 +15,6 @@ theory CCC is
   void : 0 -> A;
   fix : ((A -> B) -> (A -> B)) -> A -> B;
   transport : Path U A B -> A -> B;
-  -- structural type formers: type values built compositionally, so the
-  -- body of a universe path can depend on its interval variable, e.g.
-  --   <i> typrod <p @ i, type(bits[8])>
-  -- Compile-time only: reduced away by cubical normalisation, never run.
-  typrod : U * U -> U;
-  tysum : U * U -> U;
-  tyarrow : U * U -> U;
   cases : (((A * B) -> C) * ((A * D) -> C)) * (A * (B + D)) -> C;
   tt : 1 = unit ∘ id;
   swap : A * B -> B * A = <snd, fst>;

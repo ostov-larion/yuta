@@ -18,8 +18,10 @@ green and adds its own tests under `tests/`.
   and the structural type values `C_TYPROD`, `C_TYSUM`, `C_TYARROW` in
   addition to the ordinary point-free/core forms.
 - Closed point-free normalisation handles composition, application,
-  pairs, `id`, `fst`/`snd`, `apply`, `curry`, path constructors and the
-  type formers (`typrod <a, b>` folds into a `C_TYPROD` node).
+  pairs, `id`, `fst`/`snd`, `apply`, `curry` and path constructors.
+  The type-value forms `typrod <a, b>` etc. desugar directly to
+  `C_TYPROD`/`C_TYSUM`/`C_TYARROW` cores (they are syntax, not names
+  looked up in a library).
 - Cubical reduction runs in two deterministic passes: first every
   `transport` application is reduced against the type families *as
   written* (so an interval-dependent family is still interval-dependent
@@ -65,12 +67,15 @@ Implemented and tested:
 - Argument-free `refl` requires an expected `Path U A A`; endpoints must be
   definitionally equal, and term-level `refl` cannot drive universe
   transport.
-- **Structural type values**: `typrod`, `tysum`, `tyarrow` (`U * U -> U`,
-  declared in `lib/ccc.yu`) build type values compositionally, so a
-  universe path body can mention its interval variable:
-  `<i> typrod <q @ i, type(bits[8])>`.  A path body must compute to a type
-  at both endpoints (checked with `typeValueOfCore`), and the computed
-  endpoints are unified with the declared ones.
+- **Structural type values**: the built-in forms `typrod <A, B>`,
+  `tysum <A, B>` and `tyarrow <A, B>` build type values compositionally,
+  so a universe path body can mention its interval variable:
+  `<i> typrod <q @ i, type(bits[8])>`.  They are language forms (like
+  `type(...)`), *not* library combinators: no theory declares them, no
+  `impl` gives them an `asm` body, and no runtime cell exists for them.
+  A path body must compute to a type at both endpoints (checked with
+  `typeValueOfCore`), and the computed endpoints are unified with the
+  declared ones.
 - **Structural transport**: `transport` along a computable path becomes a
   morphism built by recursion over the family:
   - `type(T)` — the identity (a closed type cannot depend on the interval);
