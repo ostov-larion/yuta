@@ -1,0 +1,32 @@
+-- src/yuta.yu -- purely functional self-hosted yuta compiler pipeline.
+-- Written entirely in yuta using the architecture-independent standard library:
+--   CCC       -- bicartesian closed core (id, fst, snd, inl, inr, case, apply, curry, fix)
+--   Cubical   -- compile-only (mode 0) equational types & erasure
+--   Data      -- Nat, Bool, String, Vec (no machine word widths in this theory)
+--   Recursion -- cata, ana, hylo, para, apo, histo, futu, zygo (via fix)
+--   Optics    -- lenses & prisms over AST / compiler state
+--   Parser    -- pure parser combinators (pPure, pBind, pAlt, pSatisfy, pMany, pSepBy)
+--   SysIO     -- affine conduit-based IO (await, yield, fuse, source, sink)
+
+theory YutaCompiler is
+  protecting CCC;
+  extending Data, Recursion, Optics, Parser;
+  including Cubical, SysIO;
+
+  -- Compiler stages (pure, architecture-independent morphisms):
+  --   Source -> Tokens -> AST -> CheckedAST -> ErasedCore -> AsmText
+  lexSource    : Src -> (Err + Toks);
+  parseModule  : Toks -> (Err + Ast);
+  checkImports : Ast -> (Err + Ast);          -- Maude protecting/extending/including
+  checkTypes   : Ast -> (Err + TypedCore);    -- types, Path/PathP, El(term)
+  normCubical  : TypedCore -> ErasedCore;     -- De Morgan + refl/sym/compPath erasure
+  checkAffine  : ErasedCore -> (Err + ErasedCore); -- at-most-once conduit check
+  emitAsm      : ErasedCore -> Asm;           -- backend lowering (e.g. ELF64 x86_64)
+
+  -- Pure pipeline composition (no mutable state anywhere).
+  compileCore : TypedCore -> (Err + Asm);
+  compileFile : Src -> (Err + Asm);
+
+  -- Conduit driver: reads source from an affine inlet, writes assembly to
+  -- an affine outlet, threading both channels linearly.
+  runCompiler : (inlet[src] * outlet[asm]) -> (inlet[src] * outlet[asm]);
