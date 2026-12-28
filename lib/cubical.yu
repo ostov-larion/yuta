@@ -1,0 +1,19 @@
+-- lib/cubical.yu -- compile-only (mode 0) cubical / equational library.
+-- Every definition in this theory lives strictly at compile time and is
+-- erased before code generation.
+theory Cubical is
+  -- Reflexivity of type equality using the infix ≡ operator.
+  eqRefl : A ≡ A = refl;
+
+  -- Symmetry of type equality (reduced by the compiler via De Morgan ~i).
+  sym : (A ≡ B) -> (B ≡ A);
+
+  -- Transitivity (path composition) of type equality.
+  compPath : (A ≡ B) -> (B ≡ C) -> (A ≡ C);
+
+  -- Congruence: lifting a function along a path.
+  cong : (A -> B) -> Path A x y -> Path B (f x) (f y);
+
+  -- Identity transport along a reflexive universe path.
+  -- Reduces to `id` in reduceCubicalCore before code generation.
+  castRefl : A -> A = transport ∘ eqRefl;

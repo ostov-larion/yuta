@@ -1,0 +1,16 @@
+-- Full compile-only cubical check: PathP, infix ≡ / == / ≡[T], De Morgan
+-- interval algebra (~, ∧, ∨, /\, \/), and complete erasure before codegen.
+theory CubicalFullCheck is
+  a : bits[8] = utf-8|1|;
+  p : PathP U bits[8] bits[8] = refl;
+  q : bits[8] ≡ bits[8] = refl;
+  r : (bits[8] -> bits[8]) == (bits[8] -> bits[8]) = refl;
+  e1 : a ≡[bits[8]] a = refl a;
+  e2 : a ==[bits[8]] a = refl a;
+  d1 : Path I (~ i0) i1 = refl i1;
+  d2 : Path I (i0 ∧ i1) i0 = refl i0;
+  d3 : Path I (i0 ∨ i1) i1 = refl i1;
+  d4 : Path I (~ (i0 /\ i1)) ((~ i0) \/ (~ i1)) = refl i1;
+  f : bits[8] -> bits[8] = apply ∘ <transport ∘ r, transport ∘ q>;
+  g : bits[8] -> bits[8] = transport ∘ p;
+main is put ∘ <stdout ∘ tt, apply ∘ <f, apply ∘ <g, a>>>

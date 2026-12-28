@@ -1,81 +1,128 @@
-# Plan: full cubical types (dependent on terms)
+# План: полностью статические (compile-only) зависимые и кубические типы для `yuta`
 
-Status: Stages A–C have partial implementations. Stage A closed-term
-indices, Stage B interval/path forms, and Stage C reflexive/constant
-universe transport are covered by regression tests. General structural
-transport and full cubical semantics remain open. Every stage must keep
-`make test` green and add its own tests under `tests/`.
+## Цель
 
-## What exists today (src/yuta.c)
+Сделать в `yuta` полноценную систему **зависимых и кубических (эквационных) типов**, которая:
+1. **Полностью статическая (compile-only, режим `0` из QTT)**: ни интервал `I`, ни вселенная `U`, ни пути `Path`/`PathP`, ни доказательства `refl` / `sym` / `trans` / `hcomp` не существуют в рантайме и не попадают в сгенерированный ассемблер.
+2. **Опирается на CCHM / Cubical Agda**: интервал с алгеброй де Моргана (`∧`, `∨`, `~`), гетерогенные пути `PathP`, структурный `transp` и однородная композиция `hcomp`.
+3. **Не ломает текущую модель `yuta`**: point-free CCC-ядро, аффинная проверка и компиляция в компактный ассемблер через `src/yuta.c`.
 
-- Types include `TY_UNIVERSE`, `TY_TERM`, term-indexed `TY_EL`, and
-  `TY_PATH` with optional term endpoints or universe type endpoints.
-- Dependency includes nat/tag indices as well as closed Core terms.
-  Ordinary unification infers metavariables; `typesDefEq` provides
-  non-linking definitional equality for path/reflexivity checks.
-- Core includes `C_COMP`, `C_PATHLAM`, `C_PATHAPP`, `C_REFL`, and
-  `C_TYPE` in addition to the ordinary point-free/core forms.
-- Closed point-free normalisation handles composition, application,
-  pairs, `id`, `fst`/`snd`, `apply`, `curry`, and path constructors.
-  Atomic constants and assembly remain opaque.
+Текущее состояние: `make test` зелёный (25/25). В `src/yuta.c` уже есть базовые `I`/`i0`/`i1`, `Path A a b`, `Path U A B`, `refl`, `<i> t`, `p @ i`, `El (term)`, `transport` по рефлексивным и константным universe-путям, и запрет эмиссии `C_I0`/`C_I1`/`C_PATHLAM`/`C_REFL`/`C_TYPE` в рантайм.
 
-## Stage A: types indexed by terms
+---
 
-Implemented and tested:
+## Теоретическая основа
 
-- `El (term)` and the legacy `El N` spelling.
-- Unknown index-name diagnostics.
-- Normal-form and alpha-aware comparison of closed index terms.
-- Acceptance of definitionally equal indices and rejection of mismatches.
+### 1. Кубическая теория типов (CCHM / Cubical Agda)
+Ссылки: [Cubical Type Theory Navya-Nyāya](https://arxiv.org/html/2605.12548), [Cubical Agda (HoTT blog)](https://homotopytypetheory.org/2018/12/06/cubical-agda/), [Agda Cubical docs](https://agda.readthedocs.io/en/latest/language/cubical.html).
 
-Remaining work: broader dependent-type constructors and their
-normalisation rules.
+- **Интервал `I`** — примитивный *нефибрантный* предтип (отдельный сорт, не поддерживает `transp`/`hcomp`), с двумя концами `i0, i1 : I` и операциями алгебры де Моргана:
+  - `i ∧ j : I` (конъюнкция / минимум: `i0 ∧ j = i0`, `i1 ∧ j = j`)
+  - `i ∨ j : I` (дизъюнкция / максимум: `i0 ∨ j = j`, `i1 ∨ j = i1`)
+  - `~ i : I` (инволюция / разворот: `~ i0 = i1`, `~ i1 = i0`, `~ (~ i) = i`, законы де Моргана `~(i ∧ j) = (~i) ∨ (~j)`)
+- **Гетерогенные пути `PathP`**:
+  - `PathP (<i> A) a0 a1` — функции из `I` в семейство типов `A(i)` с проверенными границами `p @ i0 ≡ a0` и `p @ i1 ≡ a1`.
+  - Обычный (негомогенный) путь — частный случай: `Path A a b = PathP (<i> A) a b`.
+  - `refl a = <i> a : Path A a a`.
+  - Симметрия: `sym p = <i> p @ (~ i) : Path A b a`.
+- **Обобщённый транспорт `transp`**:
+  - `transp : (A : I -> U) -> (φ : I) -> A @ i0 -> A @ i1`
+  - Условие корректности: при `φ = i1` семейство `A` должно быть константным, и тогда `transp A i1 a ≡ a`.
+  - Вычисляется *структурно* по форме типа (`*`, `+`, `->`, `PathP`, `bits[n]`, `1`, `0`).
+- **Однородная композиция `hcomp`** (следующий шаг после `transp`):
+  - Заполняет «открытую коробку» (частичные грани `φ ↦ u`) над базой `u0` в постоянном типе `A`.
+  - Даёт транзитивность (композицию) путей `compPath p q` и всю структуру высшего группоида, а также принцип индукции `J` с вычислимым `J refl ≡ d`.
+- **Унивалентность через `Glue` / `ua`** (опциональный дальний этап):
+  - `ua : (A ≃ B) -> Path U A B`, при этом `transp (ua e) x ≡ e.fst x` по определению.
 
-## Stage B: interval and path terms
+### 2. Количественная теория типов (QTT) и строгое стирание (mode `0`)
+Ссылки: [Type Theory With Erasure](https://arxiv.org/html/2605.00655), [Idris 2: QTT in Practice](https://drops.dagstuhl.de/storage/00lipics/lipics-vol194-ecoop2021/LIPIcs.ECOOP.2021.9/LIPIcs.ECOOP.2021.9.pdf).
 
-Implemented and tested:
+В QTT каждый аргумент/определение имеет кратность из полукольца `{0, 1, ω}`:
+- **`0` (compile-only / erased)**: доступно при проверке типов и нормализации, **полностью стирается** перед кодогенерацией; не может влиять на рантайм-ветвление.
+- **`1` (linear/affine)**: уже близко к существующему аффинному чекеру `yuta`.
+- **`ω` (unrestricted)**: обычные рантайм-значения.
 
-- `i0`, `i1 : I` and interval functions.
-- Path abstraction `<i> t`, path application `p @ i`, and boundary checks.
-- Term-level `refl a` and computable path application/reduction.
-- Opaque path elimination is rejected rather than silently erased.
+Для `yuta` это даёт чёткое **разделение фаз**:
+- `I`, `U`, `Path`/`PathP`, `refl`, `type(...)` живут исключительно в фазе `0`.
+- Любое определение с типом в `U`/`I`/`Path` гарантированно не попадает в рантайм-код и в финальную таблицу `.cell` (полное стирание символов).
+- Попытка использовать значение режима `0` в рантайм-позиции без предварительной редукции — ошибка компиляции.
 
-Remaining work: a larger interval/path library and more general path
-constructors.
+---
 
-## Stage C: transport and computation
+## Инфиксы в типовых сигнатурах
 
-Implemented and tested:
+Сейчас сигнатуры вроде `Path U (bits[8] -> bits[8]) (bits[8] -> bits[8])` и `Path bits[8] (f @ i0) (f @ i1)` громоздки. Предлагается ввести читаемые инфиксы (при сохранении префиксных `Path` / `PathP` как канонических форм):
 
-- `transport : Path U A B -> A -> B` in all library layers.
-- Reduction along universe `refl`, including function-valued transport.
-- Constant structural universe paths such as `<i> type(bits[8])`.
-- Path aliases that normalise through `id`, plus higher-order `apply` and
-  `curry` compositions.
-- Argument-free `refl` requires an expected `Path U A A`; endpoints must
-  be definitionally equal, and term-level `refl` cannot drive universe
-  transport.
+| Конструкция | Инфикс (Unicode) | ASCII-алиас | Значение |
+|---|---|---|---|
+| Путь / равенство (выводимый тип) | `a ≡ b` | `a == b` | `Path _ a b` |
+| Путь с явным типом | `a ≡[A] b` | `a ==[A] b` | `Path A a b` |
+| Равенство типов | `A ≡ B` | `A == B` | `Path U A B` |
+| Композиция путей (транзитивность) | `p ∙ q` | `p ++ q` | `(a ≡ b) -> (b ≡ c) -> (a ≡ c)` |
+| Инверсия пути (симметрия) | `p⁻¹` | `~p` / `sym p` | `(a ≡ b) -> (b ≡ a)` |
+| Алгебра де Моргана (на `I`) | `i ∧ j`, `i ∨ j`, `~i` | `i /\ j`, `i \/ j`, `~i` | min, max, разворот `1 - i` |
+| Стираемый аргумент (QTT mode `0`) | `{x : A} -> B` / `(0 x : A) -> B` | `{x : A} -> B` | аргумент только для проверки типов |
+| Эквивалентность (на будущее) | `A ≃ B` | `A ~= B` | тип эквивалентностей для `ua` |
 
-Remaining work: general transport along non-reflexive structural paths,
-including products, sums, functions, and nested paths. Opaque or
-non-computable transport is rejected at compile time.
+### Таблица приоритетов (от самого сильного к самому слабому)
+1. Применение и аппликация пути: `f x`, `p @ i`
+2. Унарные операции: `~ i`, `sym p`
+3. Встреча / объединение интервала: `∧`, затем `∨`
+4. Композиция путей и морфизмов: `∙`, `∘`
+5. Произведение и сумма типов: `*`, затем `+`
+6. Равенство типов / термов: `≡` / `==` (неассоциативно — нельзя писать `a ≡ b ≡ c` без скобок)
+7. Стрелка функции: `->` (правоассоциативно)
 
-## Stage D: erasure, imports, overloading
+### Примеры
+```yu
+-- Было:
+p : Path U (bits[8] -> bits[8]) (bits[8] -> bits[8]) = refl;
+r : Path bits[8] a a = refl a;
 
-Implemented safely so far:
+-- Станет:
+p : (bits[8] -> bits[8]) ≡ (bits[8] -> bits[8]) = refl;
+r : a ≡[bits[8]] a = refl a;
 
-- Computable path data is reduced before code generation.
-- Any remaining opaque cubical Core node is rejected instead of being
-  emitted as unit.
+-- С алгеброй де Моргана и композицией:
+sym_p : b ≡ a = <i> p @ (~ i);
+comp  : a ≡ c = p ∙ q;
+```
 
-Remaining work: a complete erasure strategy for all path-only values,
-imports, overloading by type, and polymorphism with monomorphisation.
+---
 
-## Risks
+## Этапы реализации
 
-- Normalisation of point-free terms must terminate; recursion is already
-  forbidden (`fix` only), which helps.
-- Transport reduction must never use unification to turn distinct
-  endpoints into equal ones.
-- Every stage changes the checker core; keep the diff per stage small
-  and test after each.
+Каждый этап должен оставлять `make test` зелёным и добавлять свои тесты в `tests/`.
+
+### Этап 1: Полное статическое стирание (mode `0`)
+- Ввести флаг/проверку `isCompileOnlyTy(Ty *)` для `TY_INTERVAL`, `TY_UNIVERSE`, `TY_PATH`.
+- Не выделять `.cell` в секции `data` для определений, которые полностью стёрты после `reduceCubical()`.
+- Гарантировать, что ни `C_I0`, `C_I1`, `C_PATHLAM`, `C_PATHAPP`, `C_REFL`, `C_TYPE` не доживают до эмиссии ассемблера (запрет `C_I0`/`C_I1` уже добавлен).
+- Тесты: проверка, что proof-only определения не появляются в `.asm`.
+
+### Этап 2: Инфиксы в парсере типов и интервале де Моргана
+- Расширить парсер типов (`parseType*` в `src/yuta.c`) операторами `≡` / `==` и `≡[A]` / `==[A]`, рассахаривая их напрямую в `TY_PATH`.
+- Добавить `C_IAND`, `C_IOR`, `C_INEG` и их нормализацию в `normCoreFuel` по аксиомам алгебры де Моргана (двойное отрицание, законы де Моргана, нейтральные/поглощающие элементы `i0`/`i1`).
+- Поддержать `sym` / `<i> p @ (~ i)` с корректной проверкой границ.
+- Тесты: граничные условия с `~i`, `i ∧ j`, `i ∨ j`, инфиксные сигнатуры.
+
+### Этап 3: Гетерогенные пути `PathP` и структурный `transp`
+- Добавить `PathP (<i> A) a0 a1` (где `Path A a b` — частный случай).
+- Реализовать `transp` по структуре типа:
+  - константный путь (`A` не зависит от `i`) → `id`;
+  - произведение `A * B` → `⟨transp A a, transp B b⟩`;
+  - сумма `A + B` → `case` с `transp` в каждой ветке;
+  - функция `A -> B` → контрвариантный транспорт аргумента + ковариантный результата;
+  - `bits[n]` при `n ≡ m` → `id` (с проверкой деф. равенства размеров).
+- Всё редуцируется до кодогенерации — в рантайме остаётся чистый код без `transport`.
+- Тесты: транспорт по `*`, `+`, `->` и вложенным типам.
+
+### Этап 4: `hcomp`, композиция путей и эквациональная библиотека
+- Добавить `hcomp` (однородную композицию по граням) и определить поверх неё композицию путей `p ∙ q` (`compPath`), `ap`/`cong` (конгруэнтность), `J` (индукцию по путям).
+- Оформить стандартный слой `lib/cubical.yu` (полностью compile-only).
+- Тесты: ассоциативность/единичность композиции путей, `cong`, `J refl ≡ d`.
+
+### Этап 5 (опционально): `Glue` и унивалентность `ua`
+- Добавить тип эквивалентности `A ≃ B`, `Glue` и `ua : (A ≃ B) -> A ≡ B` с вычислимым `transp (ua e) x ≡ e.fst x`.
+- Имеет смысл только после полной стабильности этапов 1–4.

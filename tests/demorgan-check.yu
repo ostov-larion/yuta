@@ -1,0 +1,9 @@
+-- Stage 2: De Morgan interval algebra (~, ∧, ∨, /\, \/) normalized
+-- completely at compile time in path endpoints and erased before codegen.
+theory DeMorganCheck is
+  p : Path I (~ i0) i1 = refl i1;
+  q : Path I (i0 ∧ i1) i0 = refl i0;
+  r : Path I (i0 ∨ i1) i1 = refl i1;
+  s : Path I (~ (i0 /\ i1)) ((~ i0) \/ (~ i1)) = refl i1;
+  t : bits[8] ≡ bits[8] = refl;
+main is put ∘ <stdout ∘ tt, apply ∘ <transport ∘ t, utf-8|1|>>
