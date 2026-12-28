@@ -1,34 +1,38 @@
--- lib/sys-io.yu -- conduit-based system programming IO for ELF64 (x86_64).
--- All IO channels are affine conduits (inlet[tag] / outlet[tag]) threaded
--- linearly through operations so they can never be duplicated.
+-- lib/sys-io.yu -- architecture-independent conduit-based system IO.
+-- No machine word width (bits[64]/bits[8]) appears in this theory.
+-- Following the conduit model (Source / Sink / Conduit / fuse), every IO
+-- resource is an affine conduit channel (`inlet[tag]` or `outlet[tag]`).
 theory SysIO is
   protecting CCC;
   extending IO;
 
-  -- File descriptors / paths represented as (ptr : bits[64], len : bits[64]).
-  openRead  : (bits[64] * bits[64]) -> (1 + inlet[fd]);
-  openWrite : (bits[64] * bits[64]) -> (1 + outlet[fd]);
+  -- Conduit primitives: fuse connects upstream Source/Conduit to downstream.
+  await     : inlet[ch] -> (1 + (inlet[ch] * A));
+  yield     : (outlet[ch] * A) -> outlet[ch];
+  fuse      : ((inlet[a] -> outlet[b]) * (inlet[b] -> outlet[c])) -> (inlet[a] -> outlet[c]);
+  source    : (1 -> inlet[ch]);
+  sink      : (outlet[ch] -> 1);
+
+  -- File conduits (path/chunk types are abstract, independent of word size).
+  openRead  : P -> (1 + inlet[fd]);
+  openWrite : P -> (1 + outlet[fd]);
   closeIn   : inlet[fd] -> 1;
   closeOut  : outlet[fd] -> 1;
-  seekIn    : (inlet[fd] * bits[64]) -> inlet[fd];
-  seekOut   : (outlet[fd] * bits[64]) -> outlet[fd];
-
-  -- Bulk conduit read/write.
-  readByte  : inlet[fd] -> (1 + (inlet[fd] * bits[8]));
-  writeByte : (outlet[fd] * bits[8]) -> outlet[fd];
+  seekIn    : (inlet[fd] * N) -> inlet[fd];
+  seekOut   : (outlet[fd] * N) -> outlet[fd];
   flushOut  : outlet[fd] -> outlet[fd];
 
-  -- Filesystem & process conduits.
-  sysExit   : bits[64] -> 0;
-  sysArgv   : 1 -> (bits[64] * bits[64]);
-  sysEnv    : (bits[64] * bits[64]) -> (1 + (bits[64] * bits[64]));
-  sysStat   : (bits[64] * bits[64]) -> (1 + (bits[64] * bits[64]));
-  sysMkdir  : (bits[64] * bits[64]) -> (1 + 1);
-  sysUnlink : (bits[64] * bits[64]) -> (1 + 1);
+  -- Process & filesystem operations.
+  sysExit   : N -> 0;
+  sysArgv   : 1 -> R;
+  sysEnv    : P -> (1 + P);
+  sysStat   : P -> (1 + R);
+  sysMkdir  : P -> (1 + 1);
+  sysUnlink : P -> (1 + 1);
 
-  -- Network socket conduits.
-  sockOpen   : bits[64] -> (1 + (inlet[sock] * outlet[sock]));
-  sockBind   : ((inlet[sock] * outlet[sock]) * bits[64]) -> (1 + (inlet[sock] * outlet[sock]));
-  sockListen : ((inlet[sock] * outlet[sock]) * bits[64]) -> (1 + (inlet[sock] * outlet[sock]));
+  -- Network socket conduits (bidirectional inlet/outlet pair).
+  sockOpen   : P -> (1 + (inlet[sock] * outlet[sock]));
+  sockBind   : ((inlet[sock] * outlet[sock]) * P) -> (1 + (inlet[sock] * outlet[sock]));
+  sockListen : ((inlet[sock] * outlet[sock]) * N) -> (1 + (inlet[sock] * outlet[sock]));
   sockAccept : (inlet[sock] * outlet[sock]) -> (1 + (inlet[conn] * outlet[conn]));
   sockClose  : (inlet[conn] * outlet[conn]) -> 1;
