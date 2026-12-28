@@ -1,0 +1,563 @@
+-- lib/bits-sm83.yu -- bits operations for SM83 in ASM on plain 16-bit
+-- words (bits[n] values are truncated to the 16-bit machine word;
+-- sizes/shifts >= 16 behave as on every 16-bit target).
+-- ABI: HL = accumulator; pair block [fst][snd] (2 LE words) at HL.
+impl BITS for sm83 is
+  badd : bits[n] * bits[n] -> bits[n] = asm|
+    inc hl
+    inc hl
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    dec hl
+    dec hl
+    dec hl
+    ld a,(hl)
+    inc hl
+    ld l,a
+    ld a,(hl)
+    ld h,a
+    add hl,de
+    ret
+  |;
+  bsub : bits[n] * bits[n] -> bits[n] = asm|
+    inc hl
+    inc hl
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    dec hl
+    dec hl
+    dec hl
+    ld a,(hl)
+    inc hl
+    ld l,a
+    ld a,(hl)
+    ld h,a
+    ld a,e
+    cpl
+    inc a
+    ld e,a
+    ld a,d
+    cpl
+    adc a,0
+    ld d,a
+    add hl,de
+    ret
+  |;
+  bmul : bits[n] * bits[n] -> bits[n] = asm|
+    inc hl
+    inc hl
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    dec hl
+    dec hl
+    dec hl
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    ld b,a
+    ld hl,0
+    bmul_loop_%uuid:
+    ld a,e
+    and a,1
+    jr z,bmul_skip_%uuid
+    add hl,bc
+    bmul_skip_%uuid:
+    sla c
+    rl b
+    srl d
+    rr e
+    ld a,d
+    or a
+    jr nz,bmul_loop_%uuid
+    ld a,e
+    or a
+    jr nz,bmul_loop_%uuid
+    ret
+  |;
+  band : bits[n] * bits[n] -> bits[n] = asm|
+    inc hl
+    inc hl
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    dec hl
+    dec hl
+    dec hl
+    ld a,(hl)
+    inc hl
+    ld l,a
+    ld a,(hl)
+    ld h,a
+    ld a,l
+    and a,e
+    ld l,a
+    ld a,h
+    and a,d
+    ld h,a
+    ret
+  |;
+  bor : bits[n] * bits[n] -> bits[n] = asm|
+    inc hl
+    inc hl
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    dec hl
+    dec hl
+    dec hl
+    ld a,(hl)
+    inc hl
+    ld l,a
+    ld a,(hl)
+    ld h,a
+    ld a,l
+    or a,e
+    ld l,a
+    ld a,h
+    or a,d
+    ld h,a
+    ret
+  |;
+  bxor : bits[n] * bits[n] -> bits[n] = asm|
+    inc hl
+    inc hl
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    dec hl
+    dec hl
+    dec hl
+    ld a,(hl)
+    inc hl
+    ld l,a
+    ld a,(hl)
+    ld h,a
+    ld a,l
+    xor a,e
+    ld l,a
+    ld a,h
+    xor a,d
+    ld h,a
+    ret
+  |;
+  bnot : bits[n] -> bits[n] = asm|
+    ld a,l
+    cpl
+    ld l,a
+    ld a,h
+    cpl
+    ld h,a
+    ret
+  |;
+  beq : bits[n] * bits[n] -> bits[1] = asm|
+    inc hl
+    inc hl
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    dec hl
+    dec hl
+    dec hl
+    ld a,(hl)
+    cp e
+    jr nz,beq_no_%uuid
+    inc hl
+    ld a,(hl)
+    cp d
+    jr nz,beq_no_%uuid
+    ld hl,1
+    ret
+    beq_no_%uuid:
+    ld hl,0
+    ret
+  |;
+  blt : bits[n] * bits[n] -> bits[1] = asm|
+    inc hl
+    inc hl
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    dec hl
+    dec hl
+    dec hl
+    ld a,(hl)
+    inc hl
+    ld l,a
+    ld a,(hl)
+    ld h,a
+    ld a,e
+    cpl
+    inc a
+    ld e,a
+    ld a,d
+    cpl
+    adc a,0
+    ld d,a
+    add hl,de
+    jr c,blt_no_%uuid
+    ld hl,1
+    ret
+    blt_no_%uuid:
+    ld hl,0
+    ret
+  |;
+  bcat4 : bits[n] * bits[4] -> bits[n + 4] = asm|
+    inc hl
+    inc hl
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    dec hl
+    dec hl
+    dec hl
+    ld a,(hl)
+    inc hl
+    ld l,a
+    ld a,(hl)
+    ld h,a
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    ld a,l
+    or a,e
+    ld l,a
+    ld a,h
+    or a,d
+    ld h,a
+    ret
+  |;
+  bcat8 : bits[n] * bits[8] -> bits[n + 8] = asm|
+    inc hl
+    inc hl
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    dec hl
+    dec hl
+    dec hl
+    ld a,(hl)
+    inc hl
+    ld l,a
+    ld a,(hl)
+    ld h,a
+    ld a,l
+    ld l,0
+    ld h,a
+    ld a,l
+    or a,e
+    ld l,a
+    ld a,h
+    or a,d
+    ld h,a
+    ret
+  |;
+  bcatS : (bits[n] * bits[m]) * bits[64] -> bits[n + m] = asm|
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld b,a
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    ld a,e
+    ld (__yuta_tmp),a
+    ld a,d
+    ld (__yuta_tmp+1),a
+    ld h,b
+    ld l,c
+    ld a,(hl)
+    inc hl
+    ld e,a
+    ld a,(hl)
+    inc hl
+    ld d,a
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    ld b,a
+    ld a,c
+    ld (__yuta_tmp2),a
+    ld a,b
+    ld (__yuta_tmp2+1),a
+    ld h,d
+    ld l,e
+    ld a,(__yuta_tmp+1)
+    or a
+    jr nz,bcatS_snd_%uuid
+    ld a,(__yuta_tmp)
+    cp 16
+    jr nc,bcatS_snd_%uuid
+    or a
+    jr z,bcatS_or_%uuid
+    ld b,a
+    bcatS_shl_%uuid:
+    add hl,hl
+    dec b
+    jr nz,bcatS_shl_%uuid
+    bcatS_or_%uuid:
+    ld a,(__yuta_tmp2)
+    or a,l
+    ld l,a
+    ld a,(__yuta_tmp2+1)
+    or a,h
+    ld h,a
+    ret
+    bcatS_snd_%uuid:
+    ld a,(__yuta_tmp2)
+    ld l,a
+    ld a,(__yuta_tmp2+1)
+    ld h,a
+    ret
+  |;
+  bbyte : bits[n] * bits[64] -> bits[8] = asm|
+    ld a,(hl)
+    inc hl
+    ld e,a
+    ld a,(hl)
+    inc hl
+    ld d,a
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    ld b,a
+    ld a,b
+    or a
+    jr nz,bbyte_zero_%uuid
+    ld a,c
+    cp 2
+    jr nc,bbyte_zero_%uuid
+    or a
+    jr z,bbyte_lo_%uuid
+    ld l,d
+    ld h,0
+    ret
+    bbyte_lo_%uuid:
+    ld l,e
+    ld h,0
+    ret
+    bbyte_zero_%uuid:
+    ld hl,0
+    ret
+  |;
+  bsr : bits[n] * bits[64] -> bits[n] = asm|
+    ld a,(hl)
+    inc hl
+    ld e,a
+    ld a,(hl)
+    inc hl
+    ld d,a
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    ld b,a
+    ld a,b
+    or a
+    jr nz,bsr_zero_%uuid
+    ld a,c
+    cp 16
+    jr nc,bsr_zero_%uuid
+    ld b,a
+    ld a,b
+    or a
+    jr z,bsr_done_%uuid
+    bsr_loop_%uuid:
+    srl d
+    rr e
+    dec b
+    jr nz,bsr_loop_%uuid
+    bsr_done_%uuid:
+    ld h,d
+    ld l,e
+    ret
+    bsr_zero_%uuid:
+    ld hl,0
+    ret
+  |;
+  bshl : bits[n] * bits[64] -> bits[n] = asm|
+    ld a,(hl)
+    inc hl
+    ld e,a
+    ld a,(hl)
+    inc hl
+    ld d,a
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    ld b,a
+    ld a,b
+    or a
+    jr nz,bshl_zero_%uuid
+    ld a,c
+    cp 16
+    jr nc,bshl_zero_%uuid
+    ld b,a
+    ld a,b
+    or a
+    jr z,bshl_done_%uuid
+    ld h,d
+    ld l,e
+    bshl_loop_%uuid:
+    add hl,hl
+    dec b
+    jr nz,bshl_loop_%uuid
+    ret
+    bshl_done_%uuid:
+    ld h,d
+    ld l,e
+    ret
+    bshl_zero_%uuid:
+    ld hl,0
+    ret
+  |;
+  bsum : bits[1] -> 1 + 1 = asm|
+    ld e,l
+    ld d,h
+    ld a,(__yuta_arena_ptr)
+    ld l,a
+    ld a,(__yuta_arena_ptr+1)
+    ld h,a
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    inc hl
+    ld bc,__yuta_unit
+    ld (hl),c
+    inc hl
+    ld (hl),b
+    ld a,l
+    ld (__yuta_arena_ptr),a
+    ld a,h
+    ld (__yuta_arena_ptr+1),a
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ret
+  |;
+  bconst : bits[64] * bits[64] -> bits[m] = asm|
+    ld a,(hl)
+    inc hl
+    ld e,a
+    ld a,(hl)
+    inc hl
+    ld d,a
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    ld b,a
+    ld h,b
+    ld l,c
+    ld a,d
+    or a
+    jr nz,bconst_done_%uuid
+    ld a,e
+    cp 16
+    jr nc,bconst_done_%uuid
+    or a
+    jr z,bconst_zero_%uuid
+    cp 9
+    jr c,bconst_lo_%uuid
+    sub a,8
+    ld b,a
+    ld a,1
+    bconst_shl1_%uuid:
+    sla a
+    dec b
+    jr nz,bconst_shl1_%uuid
+    dec a
+    ld e,a
+    ld a,h
+    and a,e
+    ld h,a
+    jr bconst_done_%uuid
+    bconst_lo_%uuid:
+    ld b,a
+    ld a,1
+    bconst_shl2_%uuid:
+    sla a
+    dec b
+    jr nz,bconst_shl2_%uuid
+    dec a
+    ld e,a
+    ld a,l
+    and a,e
+    ld l,a
+    ld h,0
+    jr bconst_done_%uuid
+    bconst_zero_%uuid:
+    ld hl,0
+    bconst_done_%uuid:
+    ret
+  |;
+  bresize : bits[n] * bits[64] -> bits[m] = asm|
+    ld a,(hl)
+    inc hl
+    ld e,a
+    ld a,(hl)
+    inc hl
+    ld d,a
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    ld b,a
+    ld a,c
+    ld (__yuta_tmp),a
+    ld a,b
+    ld (__yuta_tmp+1),a
+    ld h,d
+    ld l,e
+    ld a,(__yuta_tmp+1)
+    or a
+    jr nz,bresize_done_%uuid
+    ld a,(__yuta_tmp)
+    cp 16
+    jr nc,bresize_done_%uuid
+    or a
+    jr z,bresize_zero_%uuid
+    cp 9
+    jr c,bresize_lo_%uuid
+    sub a,8
+    ld b,a
+    ld a,1
+    bresize_shl1_%uuid:
+    sla a
+    dec b
+    jr nz,bresize_shl1_%uuid
+    dec a
+    ld e,a
+    ld a,h
+    and a,e
+    ld h,a
+    jr bresize_done_%uuid
+    bresize_lo_%uuid:
+    ld b,a
+    ld a,1
+    bresize_shl2_%uuid:
+    sla a
+    dec b
+    jr nz,bresize_shl2_%uuid
+    dec a
+    ld e,a
+    ld a,l
+    and a,e
+    ld l,a
+    ld h,0
+    jr bresize_done_%uuid
+    bresize_zero_%uuid:
+    ld hl,0
+    bresize_done_%uuid:
+    ret
+  |;

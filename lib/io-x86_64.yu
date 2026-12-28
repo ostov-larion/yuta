@@ -1,0 +1,92 @@
+-- lib/io-x86_64.yu -- IO combinators in ASM (read/write syscalls, 1 byte).
+-- Channel block = [fd word], bump-allocated inline from the static arena.
+-- get returns <inl byte | inr unit(eof), channel'> as plain words/blocks:
+-- the byte is a bits[8] word, sums are [tag][payload] blocks.
+impl IO for x86_64 is
+  stdin : 1 -> inlet[stdin] = asm|
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [rax], 0
+    ret
+  |;
+  stdout : 1 -> outlet[stdout] = asm|
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [rax], 1
+    ret
+  |;
+  stderr : 1 -> outlet[stderr] = asm|
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [rax], 2
+    ret
+  |;
+  get : inlet[t] -> (bits[8] + 1) * inlet[t] = asm|
+    mov rcx, [rax]
+    push rcx
+    sub rsp, 16
+    mov rdi, rcx
+    mov rsi, rsp
+    mov edx, 1
+    xor eax, eax
+    syscall
+    cmp rax, 1
+    je gethave_%uuid
+    lea rcx, [rip+__yuta_unit]
+    mov r10, rcx
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [rax], 1
+    mov [rax+8], r10
+    mov r11, rax
+    mov rcx, [rsp+16]
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov [rax], rcx
+    mov r10, rax
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov [rax], r11
+    mov [rax+8], r10
+    add rsp, 16
+    pop rcx
+    ret
+    gethave_%uuid:
+    movzx r10, byte ptr [rsp]
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [rax], 0
+    mov [rax+8], r10
+    mov r11, rax
+    mov rcx, [rsp+16]
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov [rax], rcx
+    mov r10, rax
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov [rax], r11
+    mov [rax+8], r10
+    add rsp, 16
+    pop rcx
+    ret
+  |;
+  put : (outlet[t] * bits[8]) -> outlet[t] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov r8, [rcx]
+    push r8
+    sub rsp, 8
+    mov [rsp], dl
+    mov rsi, rsp
+    mov rdi, r8
+    mov edx, 1
+    mov eax, 1
+    syscall
+    add rsp, 8
+    pop rcx
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov [rax], rcx
+    ret
+  |;

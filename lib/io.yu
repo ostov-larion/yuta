@@ -1,0 +1,9 @@
+-- lib/io.yu -- channel types inlet[tag]/outlet[tag] are compiler types;
+-- the operations on them are library combinators.  Channels are affine:
+-- get/put thread a fresh channel value (the old one is consumed).
+theory IO is
+  get : inlet[t] -> (bits[8] + 1) * inlet[t];
+  put : (outlet[t] * bits[8]) -> outlet[t];
+  stdin : 1 -> inlet[stdin];
+  stdout : 1 -> outlet[stdout];
+  stderr : 1 -> outlet[stderr];

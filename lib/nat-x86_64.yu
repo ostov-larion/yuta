@@ -1,0 +1,599 @@
+-- lib/nat-x86_64.yu -- NAT impl for x86_64 in ASM.
+-- Word = 64 bits.  Even word = small (value = word >> 1, so small
+-- values are < 2^63); odd word = block pointer with the tag bit set,
+-- block = [nlimbs][limb0]... little-endian 64-bit limbs, bump
+-- allocated inline from __yuta_arena_ptr like everywhere else.
+-- Canonical form (maintained by every op): small-range values are
+-- stored small, big blocks have a nonzero top limb.
+impl NAT for x86_64 is
+  nsucc : Nat -> Nat = asm|
+    test al, 1
+    jnz succ_big_%uuid
+    cmp rax, -2
+    je succ_prom_%uuid
+    add rax, 2
+    ret
+    succ_prom_%uuid:
+    mov rax, 0x8000000000000000
+    mov r10, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [r10], 1
+    mov [r10+8], rax
+    lea rax, [r10+1]
+    ret
+    succ_big_%uuid:
+    mov r10, rax
+    and r10, -2
+    mov rcx, [r10]
+    lea r11, [r10+rcx*8+8]
+    lea rsi, [r10+8]
+    succ_walk_%uuid:
+    inc qword ptr [rsi]
+    jnz succ_done_%uuid
+    add rsi, 8
+    cmp rsi, r11
+    jb succ_walk_%uuid
+    inc rcx
+    mov r11, [rip+__yuta_arena_ptr]
+    lea rax, [rcx+1]
+    shl rax, 3
+    add rax, r11
+    mov [rip+__yuta_arena_ptr], rax
+    mov [r11], rcx
+    lea rsi, [r11+8]
+    succ_zero_%uuid:
+    mov qword ptr [rsi], 0
+    add rsi, 8
+    dec rcx
+    jnz succ_zero_%uuid
+    mov qword ptr [rsi], 1
+    lea rax, [r11+1]
+    ret
+    succ_done_%uuid:
+    lea rax, [r10+1]
+    ret
+  |;
+  npred : Nat -> Nat = asm|
+    test al, 1
+    jnz pred_big_%uuid
+    test rax, rax
+    jz pred_ret_%uuid
+    sub rax, 2
+    pred_ret_%uuid:
+    ret
+    pred_big_%uuid:
+    mov rsi, rax
+    and rsi, -2
+    mov rcx, [rsi]
+    mov r10, [rip+__yuta_arena_ptr]
+    lea rax, [rcx+1]
+    shl rax, 3
+    add rax, r10
+    mov [rip+__yuta_arena_ptr], rax
+    mov [r10], rcx
+    lea rdi, [rsi+8]
+    lea r8, [r10+8]
+    xor r9d, r9d
+    pred_loop_%uuid:
+    mov rax, [rdi]
+    sbb rax, r9
+    mov [r8], rax
+    lea rdi, [rdi+8]
+    lea r8, [r8+8]
+    dec rcx
+    jnz pred_loop_%uuid
+    jmp pred_norm_%uuid
+    pred_norm_%uuid:
+    mov rax, [r10]
+    pred_ntop_%uuid:
+    cmp rax, 1
+    jbe pred_nsmall_%uuid
+    mov rcx, [r10+rax*8]
+    test rcx, rcx
+    jnz pred_ndone_%uuid
+    dec rax
+    mov [r10], rax
+    jmp pred_ntop_%uuid
+    pred_nsmall_%uuid:
+    mov rax, [r10+8]
+    test rax, rax
+    jns pred_ntosmall_%uuid
+    lea rax, [r10+1]
+    ret
+    pred_ntosmall_%uuid:
+    shl rax, 1
+    ret
+    pred_ndone_%uuid:
+    lea rax, [r10+1]
+    ret
+  |;
+  nfrom : bits[64] -> Nat = asm|
+    test rax, rax
+    js from_big_%uuid
+    shl rax, 1
+    ret
+    from_big_%uuid:
+    mov r10, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [r10], 1
+    mov [r10+8], rax
+    lea rax, [r10+1]
+    ret
+  |;
+  nto : Nat -> bits[64] = asm|
+    test al, 1
+    jnz nto_big_%uuid
+    shr rax, 1
+    ret
+    nto_big_%uuid:
+    and rax, -2
+    mov rax, [rax+8]
+    ret
+  |;
+  nbitlen : Nat -> bits[64] = asm|
+    test al, 1
+    jnz bl_big_%uuid
+    shr rax, 1
+    jz bl_zero_%uuid
+    bsr rax, rax
+    inc rax
+    ret
+    bl_zero_%uuid:
+    xor eax, eax
+    ret
+    bl_big_%uuid:
+    mov rsi, rax
+    and rsi, -2
+    mov rcx, [rsi]
+    mov rax, [rsi+rcx*8]
+    bsr rax, rax
+    inc rax
+    dec rcx
+    shl rcx, 6
+    add rax, rcx
+    ret
+  |;
+  nadd : Nat * Nat -> Nat = asm|
+    mov r8, [rax]
+    mov r9, [rax+8]
+    test r8b, 1
+    jnz add_mixed_%uuid
+    test r9b, 1
+    jnz add_mixed_%uuid
+    shr r8, 1
+    shr r9, 1
+    lea rax, [r8+r9]
+    js add_prom_%uuid
+    shl rax, 1
+    ret
+    add_prom_%uuid:
+    mov r10, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [r10], 1
+    mov [r10+8], rax
+    lea rax, [r10+1]
+    ret
+    add_mixed_%uuid:
+    mov rsi, r8
+    and rsi, -2
+    test r8b, 1
+    jnz add_ahave_%uuid
+    mov r10, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [r10], 1
+    shr r8, 1
+    mov [r10+8], r8
+    mov rsi, r10
+    add_ahave_%uuid:
+    mov rdi, r9
+    and rdi, -2
+    test r9b, 1
+    jnz add_bhave_%uuid
+    mov r10, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [r10], 1
+    shr r9, 1
+    mov [r10+8], r9
+    mov rdi, r10
+    add_bhave_%uuid:
+    mov rcx, [rsi]
+    mov rdx, [rdi]
+    mov r8, rcx
+    cmp r8, rdx
+    jae add_haven_%uuid
+    mov r8, rdx
+    add_haven_%uuid:
+    inc r8
+    mov r10, [rip+__yuta_arena_ptr]
+    lea rax, [r8+1]
+    shl rax, 3
+    add rax, r10
+    mov [rip+__yuta_arena_ptr], rax
+    mov [r10], r8
+    lea rsi, [rsi+8]
+    lea rdi, [rdi+8]
+    lea r9, [r10+8]
+    mov rcx, [rsi-8]
+    mov rdx, [rdi-8]
+    mov r12, r8
+    xor r11d, r11d
+    add_loop_%uuid:
+    xor eax, eax
+    test rcx, rcx
+    jz add_lb_%uuid
+    mov rax, [rsi]
+    lea rsi, [rsi+8]
+    dec rcx
+    add_lb_%uuid:
+    mov r8, 0
+    test rdx, rdx
+    jz add_ld_%uuid
+    mov r8, [rdi]
+    lea rdi, [rdi+8]
+    dec rdx
+    add_ld_%uuid:
+    add rax, r11
+    mov r11d, 0
+    adc r11, 0
+    add rax, r8
+    adc r11, 0
+    mov [r9], rax
+    lea r9, [r9+8]
+    dec r12
+    jnz add_loop_%uuid
+    jmp add_norm_%uuid
+    add_norm_%uuid:
+    mov rax, [r10]
+    add_ntop_%uuid:
+    cmp rax, 1
+    jbe add_nsmall_%uuid
+    mov rcx, [r10+rax*8]
+    test rcx, rcx
+    jnz add_ndone_%uuid
+    dec rax
+    mov [r10], rax
+    jmp add_ntop_%uuid
+    add_nsmall_%uuid:
+    mov rax, [r10+8]
+    test rax, rax
+    jns add_ntosmall_%uuid
+    lea rax, [r10+1]
+    ret
+    add_ntosmall_%uuid:
+    shl rax, 1
+    ret
+    add_ndone_%uuid:
+    lea rax, [r10+1]
+    ret
+  |;
+  nsub : Nat * Nat -> Nat = asm|
+    mov r8, [rax]
+    mov r9, [rax+8]
+    test r8b, 1
+    jnz sub_mixed_%uuid
+    test r9b, 1
+    jnz sub_mixed_%uuid
+    shr r8, 1
+    shr r9, 1
+    cmp r8, r9
+    jb sub_zero_%uuid
+    sub r8, r9
+    shl r8, 1
+    mov rax, r8
+    ret
+    sub_zero_%uuid:
+    xor eax, eax
+    ret
+    sub_mixed_%uuid:
+    mov rsi, r8
+    and rsi, -2
+    test r8b, 1
+    jnz sub_ahave_%uuid
+    mov r10, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [r10], 1
+    shr r8, 1
+    mov [r10+8], r8
+    mov rsi, r10
+    sub_ahave_%uuid:
+    mov rdi, r9
+    and rdi, -2
+    test r9b, 1
+    jnz sub_bhave_%uuid
+    mov r10, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [r10], 1
+    shr r9, 1
+    mov [r10+8], r9
+    mov rdi, r10
+    sub_bhave_%uuid:
+    mov rcx, [rsi]
+    mov rdx, [rdi]
+    cmp rcx, rdx
+    jb sub_zero2_%uuid
+    ja sub_go_%uuid
+    lea r8, [rsi+rcx*8]
+    lea r9, [rdi+rdx*8]
+    sub_cmp_%uuid:
+    mov rax, [r8]
+    cmp rax, [r9]
+    jb sub_zero2_%uuid
+    ja sub_go_%uuid
+    lea r8, [r8-8]
+    lea r9, [r9-8]
+    dec rcx
+    jnz sub_cmp_%uuid
+    xor eax, eax
+    ret
+    sub_zero2_%uuid:
+    xor eax, eax
+    ret
+    sub_go_%uuid:
+    mov rcx, [rsi]
+    mov r10, [rip+__yuta_arena_ptr]
+    lea rax, [rcx+1]
+    shl rax, 3
+    add rax, r10
+    mov [rip+__yuta_arena_ptr], rax
+    mov [r10], rcx
+    lea rsi, [rsi+8]
+    lea rdi, [rdi+8]
+    lea r9, [r10+8]
+    mov rcx, [rsi-8]
+    mov rdx, [rdi-8]
+    mov r12, rcx
+    sub r12, rdx
+    xor r11d, r11d
+    sub_p1_%uuid:
+    mov rax, [rsi]
+    lea rsi, [rsi+8]
+    mov r8, [rdi]
+    lea rdi, [rdi+8]
+    sbb rax, r8
+    mov [r9], rax
+    lea r9, [r9+8]
+    dec rdx
+    jnz sub_p1_%uuid
+    dec r12
+    js sub_norm_%uuid
+    sub_p2_%uuid:
+    mov rax, [rsi]
+    lea rsi, [rsi+8]
+    sbb rax, 0
+    mov [r9], rax
+    lea r9, [r9+8]
+    dec r12
+    jns sub_p2_%uuid
+    sub_norm_%uuid:
+    mov rax, [r10]
+    sub_ntop_%uuid:
+    cmp rax, 1
+    jbe sub_nsmall_%uuid
+    mov rcx, [r10+rax*8]
+    test rcx, rcx
+    jnz sub_ndone_%uuid
+    dec rax
+    mov [r10], rax
+    jmp sub_ntop_%uuid
+    sub_nsmall_%uuid:
+    mov rax, [r10+8]
+    test rax, rax
+    jns sub_ntosmall_%uuid
+    lea rax, [r10+1]
+    ret
+    sub_ntosmall_%uuid:
+    shl rax, 1
+    ret
+    sub_ndone_%uuid:
+    lea rax, [r10+1]
+    ret
+  |;
+  nmul : Nat * Nat -> Nat = asm|
+    mov r8, [rax]
+    mov r9, [rax+8]
+    test r8b, 1
+    jnz mul_mixed_%uuid
+    test r9b, 1
+    jnz mul_mixed_%uuid
+    shr r8, 1
+    shr r9, 1
+    mov rax, r8
+    mul r9
+    test rdx, rdx
+    jnz mul_prom2_%uuid
+    test rax, rax
+    js mul_prom1_%uuid
+    shl rax, 1
+    ret
+    mul_prom1_%uuid:
+    mov r10, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [r10], 1
+    mov [r10+8], rax
+    lea rax, [r10+1]
+    ret
+    mul_prom2_%uuid:
+    mov r8, rax
+    mov r9, rdx
+    mov r10, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 24
+    mov qword ptr [r10], 2
+    mov [r10+8], r8
+    mov [r10+16], r9
+    lea rax, [r10+1]
+    ret
+    mul_mixed_%uuid:
+    mov rsi, r8
+    and rsi, -2
+    test r8b, 1
+    jnz mul_ahave_%uuid
+    mov r10, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [r10], 1
+    shr r8, 1
+    mov [r10+8], r8
+    mov rsi, r10
+    mul_ahave_%uuid:
+    mov rdi, r9
+    and rdi, -2
+    test r9b, 1
+    jnz mul_bhave_%uuid
+    mov r10, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov qword ptr [r10], 1
+    shr r9, 1
+    mov [r10+8], r9
+    mov rdi, r10
+    mul_bhave_%uuid:
+    mov r8, [rsi]
+    add r8, [rdi]
+    mov r10, [rip+__yuta_arena_ptr]
+    lea rax, [r8+1]
+    shl rax, 3
+    add rax, r10
+    mov [rip+__yuta_arena_ptr], rax
+    mov [r10], r8
+    lea r9, [r10+8]
+    mov rcx, r8
+    mul_w0_%uuid:
+    mov qword ptr [r9], 0
+    lea r9, [r9+8]
+    dec rcx
+    jnz mul_w0_%uuid
+    mov r12, [rsi]
+    lea rsi, [rsi+8]
+    lea r14, [rdi+8]
+    lea r15, [r10+8]
+    mul_outer_%uuid:
+    xor r11d, r11d
+    mov r9, r15
+    mov r13, [r14-8]
+    mov rdi, r14
+    mul_inner_%uuid:
+    mov rax, [rsi]
+    mul qword ptr [rdi]
+    add rax, [r9]
+    adc rdx, 0
+    add rax, r11
+    adc rdx, 0
+    mov [r9], rax
+    mov r11, rdx
+    lea r9, [r9+8]
+    lea rdi, [rdi+8]
+    dec r13
+    jnz mul_inner_%uuid
+    mov [r9], r11
+    lea rsi, [rsi+8]
+    lea r15, [r15+8]
+    dec r12
+    jnz mul_outer_%uuid
+    jmp mul_norm_%uuid
+    mul_norm_%uuid:
+    mov rax, [r10]
+    mul_ntop_%uuid:
+    cmp rax, 1
+    jbe mul_nsmall_%uuid
+    mov rcx, [r10+rax*8]
+    test rcx, rcx
+    jnz mul_ndone_%uuid
+    dec rax
+    mov [r10], rax
+    jmp mul_ntop_%uuid
+    mul_nsmall_%uuid:
+    mov rax, [r10+8]
+    test rax, rax
+    jns mul_ntosmall_%uuid
+    lea rax, [r10+1]
+    ret
+    mul_ntosmall_%uuid:
+    shl rax, 1
+    ret
+    mul_ndone_%uuid:
+    lea rax, [r10+1]
+    ret
+  |;
+  neq : Nat * Nat -> bits[1] = asm|
+    mov r8, [rax]
+    mov r9, [rax+8]
+    test r8b, 1
+    jnz neq_mixed_%uuid
+    test r9b, 1
+    jnz neq_mixed_%uuid
+    cmp r8, r9
+    setne al
+    movzx rax, al
+    ret
+    neq_mixed_%uuid:
+    test r8b, 1
+    jz neq_yes_%uuid
+    test r9b, 1
+    jz neq_yes_%uuid
+    mov rsi, r8
+    and rsi, -2
+    mov rdi, r9
+    and rdi, -2
+    mov rcx, [rsi]
+    cmp rcx, [rdi]
+    jne neq_yes_%uuid
+    lea rsi, [rsi+8]
+    lea rdi, [rdi+8]
+    neq_loop_%uuid:
+    mov rax, [rsi]
+    cmp rax, [rdi]
+    jne neq_yes_%uuid
+    lea rsi, [rsi+8]
+    lea rdi, [rdi+8]
+    dec rcx
+    jnz neq_loop_%uuid
+    jmp neq_no_%uuid
+    neq_yes_%uuid:
+    mov rax, 1
+    ret
+    neq_no_%uuid:
+    xor eax, eax
+    ret
+  |;
+  nlt : Nat * Nat -> bits[1] = asm|
+    mov r8, [rax]
+    mov r9, [rax+8]
+    test r8b, 1
+    jnz nlt_mixed_%uuid
+    test r9b, 1
+    jnz nlt_mixed_%uuid
+    shr r8, 1
+    shr r9, 1
+    cmp r8, r9
+    setb al
+    movzx rax, al
+    ret
+    nlt_mixed_%uuid:
+    test r8b, 1
+    jz nlt_yes_%uuid
+    test r9b, 1
+    jz nlt_no_%uuid
+    mov rsi, r8
+    and rsi, -2
+    mov rdi, r9
+    and rdi, -2
+    mov rcx, [rsi]
+    cmp rcx, [rdi]
+    jb nlt_yes_%uuid
+    ja nlt_no_%uuid
+    lea r8, [rsi+rcx*8]
+    lea r9, [rdi+rcx*8]
+    nlt_loop_%uuid:
+    mov rax, [r8]
+    cmp rax, [r9]
+    jb nlt_yes_%uuid
+    ja nlt_no_%uuid
+    lea r8, [r8-8]
+    lea r9, [r9-8]
+    dec rcx
+    jnz nlt_loop_%uuid
+    nlt_no_%uuid:
+    xor eax, eax
+    ret
+    nlt_yes_%uuid:
+    mov rax, 1
+    ret
+  |;

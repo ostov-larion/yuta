@@ -1,0 +1,168 @@
+-- lib/bits-x86_64.yu -- bits operations in ASM on plain words.
+-- ABI: pair block [fst][snd] in rax; bits values are the words
+-- themselves (masked by the caller/compiler invariant). No allocation
+-- except bsum's sum block (inline bump from __yuta_arena_ptr).
+impl BITS for x86_64 is
+  badd : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax+8]
+    mov rax, [rax]
+    add rax, rcx
+    ret
+  |;
+  bsub : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax+8]
+    mov rax, [rax]
+    sub rax, rcx
+    ret
+  |;
+  bmul : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax+8]
+    mov rax, [rax]
+    imul rax, rcx
+    ret
+  |;
+  band : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax+8]
+    mov rax, [rax]
+    and rax, rcx
+    ret
+  |;
+  bor : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax+8]
+    mov rax, [rax]
+    or rax, rcx
+    ret
+  |;
+  bxor : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax+8]
+    mov rax, [rax]
+    xor rax, rcx
+    ret
+  |;
+  bnot : bits[n] -> bits[n] = asm|
+    not rax
+    ret
+  |;
+  beq : bits[n] * bits[n] -> bits[1] = asm|
+    mov rcx, [rax]
+    cmp rcx, [rax+8]
+    sete al
+    movzx rax, al
+    ret
+  |;
+  blt : bits[n] * bits[n] -> bits[1] = asm|
+    mov rcx, [rax]
+    cmp rcx, [rax+8]
+    setb al
+    movzx rax, al
+    ret
+  |;
+  bcat4 : bits[n] * bits[4] -> bits[n + 4] = asm|
+    mov rcx, [rax]
+    shl rcx, 4
+    or rcx, [rax+8]
+    mov rax, rcx
+    ret
+  |;
+  bcat8 : bits[n] * bits[8] -> bits[n + 8] = asm|
+    mov rcx, [rax]
+    shl rcx, 8
+    or rcx, [rax+8]
+    mov rax, rcx
+    ret
+  |;
+  bcatS : (bits[n] * bits[m]) * bits[64] -> bits[n + m] = asm|
+    mov rcx, [rax]
+    mov r8, [rax+8]
+    mov r9, [rcx+8]
+    mov rax, [rcx]
+    cmp r8, 64
+    jae catlo_%uuid
+    mov rcx, r8
+    shl rax, cl
+    or rax, r9
+    ret
+    catlo_%uuid:
+    mov rax, r9
+    ret
+  |;
+  bbyte : bits[n] * bits[64] -> bits[8] = asm|
+    mov rcx, [rax+8]
+    mov rax, [rax]
+    cmp rcx, 8
+    jae bzero_%uuid
+    shl rcx, 3
+    shr rax, cl
+    and rax, 255
+    ret
+    bzero_%uuid:
+    xor eax, eax
+    ret
+  |;
+  bsr : bits[n] * bits[64] -> bits[n] = asm|
+    mov rcx, [rax+8]
+    mov rax, [rax]
+    cmp rcx, 64
+    jae zero_%uuid
+    shr rax, cl
+    ret
+    zero_%uuid:
+    xor eax, eax
+    ret
+  |;
+  bshl : bits[n] * bits[64] -> bits[n] = asm|
+    mov rcx, [rax+8]
+    mov rax, [rax]
+    cmp rcx, 64
+    jae zero_%uuid
+    shl rax, cl
+    ret
+    zero_%uuid:
+    xor eax, eax
+    ret
+  |;
+  bsum : bits[1] -> 1 + 1 = asm|
+    mov rcx, rax
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov [rax], rcx
+    lea rcx, [rip+__yuta_unit]
+    mov [rax+8], rcx
+    ret
+  |;
+  bconst : bits[64] * bits[64] -> bits[m] = asm|
+    mov rcx, [rax]
+    mov rax, [rax+8]
+        cmp rcx, 64
+        jae maskdone_%uuid
+        test rcx, rcx
+        jne maskdo_%uuid
+        xor eax, eax
+        ret
+        maskdo_%uuid:
+        mov r8, 64
+        sub r8, rcx
+        mov r9, -1
+        shr r9, cl
+        and rax, r9
+        maskdone_%uuid:
+        ret
+  |;
+  bresize : bits[n] * bits[64] -> bits[m] = asm|
+    mov rcx, [rax+8]
+    mov rax, [rax]
+        cmp rcx, 64
+        jae maskdone_%uuid
+        test rcx, rcx
+        jne maskdo_%uuid
+        xor eax, eax
+        ret
+        maskdo_%uuid:
+        mov r8, 64
+        sub r8, rcx
+        mov r9, -1
+        shr r9, cl
+        and rax, r9
+        maskdone_%uuid:
+        ret
+  |;

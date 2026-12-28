@@ -1,0 +1,15 @@
+-- examples/echo.yu -- copies stdin to stdout byte by byte until EOF.
+-- Point-free fix loop; the affine inlet[stdin] is threaded through
+-- get (each step consumes the old channel, carries the fresh one),
+-- and the sum from get dispatches via cases: byte -> echo+recurse,
+-- eof -> return the outlet.
+theory Echo is
+  -- get is evaluated ONCE: <id, get . fst . snd> pairs the input with
+  -- the get result (a point-free let), projections then split it.
+  regroup : ((inlet[stdin] * outlet[stdout] -> outlet[stdout]) * (inlet[stdin] * outlet[stdout])) -> (((inlet[stdin] * outlet[stdout] -> outlet[stdout]) * outlet[stdout] * inlet[stdin]) * (bits[8] + 1)) = <<fst ∘ fst, <snd ∘ snd ∘ fst, snd ∘ snd>>, fst ∘ snd> ∘ <id, get ∘ fst ∘ snd>;
+  branch1 : (((inlet[stdin] * outlet[stdout] -> outlet[stdout]) * outlet[stdout] * inlet[stdin]) * bits[8]) -> outlet[stdout] = apply ∘ <fst ∘ fst, <snd ∘ snd ∘ fst, put ∘ <fst ∘ snd ∘ fst, snd>>>;
+  branch2 : (((inlet[stdin] * outlet[stdout] -> outlet[stdout]) * outlet[stdout] * inlet[stdin]) * 1) -> outlet[stdout] = fst ∘ snd ∘ fst;
+  body : ((inlet[stdin] * outlet[stdout] -> outlet[stdout]) * inlet[stdin] * outlet[stdout]) -> outlet[stdout] = cases ∘ <<branch1, branch2>, regroup>;
+  stepF : (inlet[stdin] * outlet[stdout] -> outlet[stdout]) -> (inlet[stdin] * outlet[stdout] -> outlet[stdout]) = curry ∘ body;
+  loop : (inlet[stdin] * outlet[stdout]) -> outlet[stdout] = fix ∘ stepF;
+main is loop ∘ <stdin ∘ tt, stdout ∘ tt>

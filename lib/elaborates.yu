@@ -1,0 +1,46 @@
+-- lib/elaborates.yu -- library elaborations of TAG|raw| literals into
+-- combinators.  Protocol: the compiler folds the raw bytes with
+--   acc = step <acc, chunk byte>     (chunk defaults to identity,
+--   acc0 = init if given, else the empty bits[0] supplied by the
+--   elaborator machinery), then applies finish if given.
+-- Names below are point-free morphisms; helpers other than
+-- init/step/chunk/finish are ordinary elaborate-internal definitions.
+elaborate utf-8 of bits[%len * 8] is
+  step : bits[n] * bits[8] -> bits[n + 8] = bcat8;
+
+elaborate hex of bits[%len * 4] is
+  d1 : bits[8] = one8;
+  d2 : bits[8] = badd ∘ <d1, d1>;
+  d3 : bits[8] = badd ∘ <d2, d1>;
+  d4 : bits[8] = badd ∘ <d2, d2>;
+  d6 : bits[8] = badd ∘ <d3, d3>;
+  d10 : bits[8] = badd ∘ <d6, d4>;
+  d48 : bits[8] = utf-8|0|;
+  d55 : bits[8] = badd ∘ <d48, badd ∘ <d6, d1>>;
+  d65 : bits[8] = utf-8|A|;
+  sz4 : bits[64] = four64;
+  lo : (bits[8] * 1) -> bits[4] = bresize ∘ <bsub ∘ <fst, d48 ∘ unit>, sz4 ∘ unit>;
+  hi : (bits[8] * 1) -> bits[4] = bresize ∘ <bsub ∘ <fst, d55 ∘ unit>, sz4 ∘ unit>;
+  chunk : bits[8] -> bits[4] =
+    cases ∘ <<hi, lo>, <id, bsum ∘ blt ∘ <id, d65 ∘ unit>>>;
+  step : bits[n] * bits[4] -> bits[n + 4] = bcat4;
+
+elaborate rat of bits[64] * bits[64] is
+  -- state S = (num * den) * flag, flag : 1 + 1 (inl = still numerator,
+  -- inr = denominator started).  Dispatch: cases on flag, then in
+  -- numerator mode a nested cases on (byte == '/').
+  init : (bits[64] * bits[64]) * (1 + 1) = <<zero64 ∘ unit, zero64 ∘ unit>, inl ∘ tt>;
+  numOf : (((bits[64] * bits[64]) * (1 + 1)) * bits[8]) * 1 -> bits[64] = fst ∘ fst ∘ fst ∘ fst;
+  denOf : (((bits[64] * bits[64]) * (1 + 1)) * bits[8]) * 1 -> bits[64] = snd ∘ fst ∘ fst ∘ fst;
+  byteOf : (((bits[64] * bits[64]) * (1 + 1)) * bits[8]) * 1 -> bits[8] = snd ∘ fst;
+  digitOf : (((bits[64] * bits[64]) * (1 + 1)) * bits[8]) * 1 -> bits[64] = bresize ∘ <bsub ∘ <byteOf, hex|30| ∘ unit>, sz64 ∘ unit>;
+  num10 : (((bits[64] * bits[64]) * (1 + 1)) * bits[8]) * 1 -> bits[64] = badd ∘ <bmul ∘ <numOf, ten64 ∘ unit>, digitOf>;
+  den10 : (((bits[64] * bits[64]) * (1 + 1)) * bits[8]) * 1 -> bits[64] = badd ∘ <bmul ∘ <denOf, ten64 ∘ unit>, digitOf>;
+  accB2 : ((((bits[64] * bits[64]) * (1 + 1)) * bits[8]) * 1) * 1 -> (bits[64] * bits[64]) * (1 + 1) = <<num10 ∘ fst, denOf ∘ fst>, inl ∘ tt>;
+  slashB2 : ((((bits[64] * bits[64]) * (1 + 1)) * bits[8]) * 1) * 1 -> (bits[64] * bits[64]) * (1 + 1) = <<numOf ∘ fst, zero64 ∘ unit>, inr ∘ tt>;
+  numMode : (((bits[64] * bits[64]) * (1 + 1)) * bits[8]) * 1 -> (bits[64] * bits[64]) * (1 + 1) =
+    cases ∘ <<accB2, slashB2>, <id, bsum ∘ beq ∘ <byteOf, hex|2F| ∘ unit>>>;
+  denMode : (((bits[64] * bits[64]) * (1 + 1)) * bits[8]) * 1 -> (bits[64] * bits[64]) * (1 + 1) = <<numOf, den10>, inr ∘ tt>;
+  step : ((bits[64] * bits[64]) * (1 + 1)) * bits[8] -> (bits[64] * bits[64]) * (1 + 1) =
+    cases ∘ <<numMode, denMode>, <id, snd ∘ fst>>;
+  finish : (bits[64] * bits[64]) * (1 + 1) -> bits[64] * bits[64] = fst;

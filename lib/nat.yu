@@ -1,0 +1,35 @@
+-- lib/nat.yu -- arbitrary-precision natural numbers as a library.
+-- A Nat value is a single machine word (bits[64] in the abstract
+-- theory).  Representation, identical in spirit on every platform:
+--   even word  -> small immediate: value = word >> 1
+--   odd word   -> pointer (low bit cleared) to a little-endian limb
+--                 block [nlimbs][limb0]...[limb_{k-1}]
+-- Canonical form: a value that fits the small range (wordbits-1 bits)
+-- is always stored small; big blocks have >= 1 limb and a nonzero top
+-- limb.  Hence operations on small numbers are O(1) (plain word ops),
+-- and on big numbers they cost O(number of limbs) = O(log n) for
+-- add/sub/compare/succ/pred; mul is schoolbook O(limbs^2).
+-- `nsub` and `npred` saturate at zero.  `nto` returns the low limb
+-- (the full value for small numbers).  `nfrom` takes a machine word.
+-- The compiler knows none of this: all of it lives here + the impls.
+theory NAT is
+  type Nat = bits[64];
+  nzero : 1 -> Nat = zero64;
+  nsucc : Nat -> Nat;
+  npred : Nat -> Nat;
+  nadd : Nat * Nat -> Nat;
+  _+_ : Nat -> Nat -> Nat = curry ∘ nadd;
+  nsub : Nat * Nat -> Nat;
+  nmul : Nat * Nat -> Nat;
+  neq : Nat * Nat -> bits[1];
+  nlt : Nat * Nat -> bits[1];
+  -- infix/prefix notation over the primitives above
+  _-_ : Nat -> Nat -> Nat = curry ∘ nsub;
+  _*_ : Nat -> Nat -> Nat = curry ∘ nmul;
+  _≠_ : Nat -> Nat -> bits[1] = curry ∘ neq;
+  _<_ : Nat -> Nat -> bits[1] = curry ∘ nlt;
+  #succ_ : Nat -> Nat = nsucc;
+  #pred_ : Nat -> Nat = npred;
+  nfrom : bits[64] -> Nat;
+  nto : Nat -> bits[64];
+  nbitlen : Nat -> bits[64];
