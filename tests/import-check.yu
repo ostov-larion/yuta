@@ -1,0 +1,10 @@
+-- Maude-style theory imports: protecting, extending, including.
+theory ImportBase is
+  baseByte : bits[8] = utf-8|1|;
+
+theory ImportCheck is
+  protecting CCC, ImportBase;
+  extending BITS;
+  including IO;
+  outByte : bits[8] = baseByte;
+main is put ∘ <stdout ∘ tt, outByte>

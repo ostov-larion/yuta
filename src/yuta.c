@@ -534,7 +534,9 @@ static NatAST *mkNatAST(int kind){ NatAST *t=xmalloc(sizeof *t); memset(t,0,size
 
 /* program layers */
 typedef struct { char *name; TypeAST *type; Expr *body; int line,col; const char *file; } RawDef; /* body NULL = declaration */
-typedef struct { char *name; RawDef *defs; int n,cap; int line; } TheoryLayer;
+enum { IMP_PROTECTING, IMP_EXTENDING, IMP_INCLUDING };
+typedef struct { int mode; char *name; int line, col; const char *file; } TheoryImport;
+typedef struct { char *name; RawDef *defs; int n,cap; TheoryImport *imports; int nImports,capImports; int line; const char *file; } TheoryLayer;
 typedef struct { char *name; char *arch; RawDef *defs; int n,cap; int line; } ImplLayer;
 typedef struct { char *tag; TypeAST *type; RawDef *defs; int n,cap; int line,embedded; } ElabLayer;
 typedef struct { char *arch; char *text; int line; } AsmBlockLayer;
@@ -1375,9 +1377,30 @@ static void parseProgram(void){
       (void)scReadIdentRun(); scSkipWsAll();
       char *nm=scReadIdentEx("theory name"); scSkipWsAll();
       scExpectKw("is"); scSkipWsAll();
-      TheoryLayer L; memset(&L,0,sizeof L); L.name=nm; L.line=line;
+      TheoryLayer L; memset(&L,0,sizeof L); L.name=nm; L.line=line; L.file=g_filename;
       PUSH(g_theories,g_nTheories,g_capTheories,L);
-      parseDefsInto(&g_theories[g_nTheories-1].defs,&g_theories[g_nTheories-1].n,&g_theories[g_nTheories-1].cap,0);
+      TheoryLayer *TL=&g_theories[g_nTheories-1];
+      for(;;){
+        scSkipWsAll();
+        while(scCur()==';'){ scAdv(); scSkipWsAll(); }
+        int imode=-1;
+        if(scIdentAhead("protecting")) imode=IMP_PROTECTING;
+        else if(scIdentAhead("extending")) imode=IMP_EXTENDING;
+        else if(scIdentAhead("including")) imode=IMP_INCLUDING;
+        if(imode<0) break;
+        int il=g_scLine, ic=g_scCol;
+        (void)scReadIdentRun(); scSkipWsAll();
+        for(;;){
+          char *inm=scReadIdentEx("theory name in import");
+          TheoryImport imp; imp.mode=imode; imp.name=inm; imp.line=il; imp.col=ic; imp.file=g_filename;
+          PUSH(TL->imports,TL->nImports,TL->capImports,imp);
+          scSkipWs();
+          if(scCur()==','){ scAdv(); scSkipWs(); continue; }
+          break;
+        }
+        defTerminator();
+      }
+      parseDefsInto(&TL->defs,&TL->n,&TL->cap,0);
     } else if(scIdentAhead("impl")){
       (void)scReadIdentRun(); scSkipWsAll();
       char *nm=scReadIdentEx("theory name after 'impl'"); scSkipWsAll();
@@ -2017,6 +2040,58 @@ static int archSelected(const char *a){ return strcmp(a,g_arch)==0; }
 static void checkAliasDups(void){
   for(int i=0;i<g_nAliases;i++) for(int j=i+1;j<g_nAliases;j++)
     if(strcmp(g_aliases[i].name,g_aliases[j].name)==0) die_at(g_filename,g_aliases[j].line,g_aliases[j].col,"duplicate type alias '%s'",g_aliases[j].name);
+}
+static const char *importModeName(int m){
+  return m==IMP_PROTECTING?"protecting":(m==IMP_EXTENDING?"extending":"including");
+}
+static int findTheoryIndex(const char *name){
+  for(int i=0;i<g_nTheories;i++) if(strcmp(g_theories[i].name,name)==0) return i;
+  return -1;
+}
+static void checkTheoryCycleDfs(int idx,int *state){
+  if(state[idx]==2) return;
+  if(state[idx]==1)
+    die_at(g_theories[idx].file?g_theories[idx].file:g_filename,g_theories[idx].line,1,"cyclic theory import involving '%s'",g_theories[idx].name);
+  state[idx]=1;
+  TheoryLayer *L=&g_theories[idx];
+  for(int i=0;i<L->nImports;i++){
+    int ti=findTheoryIndex(L->imports[i].name);
+    if(ti<0)
+      die_at(L->imports[i].file?L->imports[i].file:g_filename,L->imports[i].line,L->imports[i].col,
+             "unknown theory '%s' in %s import",L->imports[i].name,importModeName(L->imports[i].mode));
+    checkTheoryCycleDfs(ti,state);
+  }
+  state[idx]=2;
+}
+static int theoryDeclaresName(TheoryLayer *L,const char *name){
+  for(int i=0;i<L->n;i++) if(L->defs[i].name&&strcmp(L->defs[i].name,name)==0) return 1;
+  return 0;
+}
+static void checkTheoryImports(void){
+  if(g_nTheories<=0) return;
+  int *state=xmalloc(sizeof(int)*g_nTheories);
+  memset(state,0,sizeof(int)*g_nTheories);
+  for(int i=0;i<g_nTheories;i++) checkTheoryCycleDfs(i,state);
+  free(state);
+  /* Enforce Maude protecting/extending semantics: imported symbols may not
+     be redefined by the importing theory (including permits overriding). */
+  for(int i=0;i<g_nTheories;i++){
+    TheoryLayer *L=&g_theories[i];
+    for(int j=0;j<L->nImports;j++){
+      TheoryImport *imp=&L->imports[j];
+      if(imp->mode==IMP_INCLUDING) continue;
+      int ti=findTheoryIndex(imp->name);
+      if(ti<0) continue;
+      TheoryLayer *T=&g_theories[ti];
+      for(int k=0;k<L->n;k++){
+        if(L->defs[k].name&&theoryDeclaresName(T,L->defs[k].name)){
+          die_at(L->file?L->file:g_filename,L->defs[k].line,L->defs[k].col,
+                 "cannot redefine '%s' from %s theory '%s' in '%s'",
+                 L->defs[k].name,importModeName(imp->mode),T->name,L->name);
+        }
+      }
+    }
+  }
 }
 static void addTheoryDefs(void){
   for(int ti=0;ti<g_nTheories;ti++){
@@ -3521,6 +3596,7 @@ int main(int argc,char **argv){
   }
 
   checkAliasDups();
+  checkTheoryImports();
   addTheoryDefs();
   selectElabs();
   addImplDefs();
