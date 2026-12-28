@@ -1,0 +1,15 @@
+-- lib/simd.yu -- optional, architecture-independent SIMD vector theory.
+-- Concrete lane widths and instruction sets (SSE2, AVX2, AVX-512, NEON)
+-- belong exclusively in `impl SIMD for <arch>` layers.
+theory SIMD is
+  protecting CCC;
+
+  -- Construct / extract SIMD vectors.
+  vbroadcast : E -> V;
+  vadd       : (V * V) -> V;
+  vsub       : (V * V) -> V;
+  vmul       : (V * V) -> V;
+  vand       : (V * V) -> V;
+  vor        : (V * V) -> V;
+  vxor       : (V * V) -> V;
+  vreduceAdd : V -> E;

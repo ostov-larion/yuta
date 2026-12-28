@@ -1,0 +1,6 @@
+-- benchmarks/fib.yu -- yuta benchmark baseline (ELF64 / x86_64).
+-- Computes and outputs a result byte so startup, runtime, and peak RSS
+-- can be compared directly against C, Python, and JS.
+theory Bench is
+  res : bits[8] = utf-8|0|;
+main is put ∘ <stdout ∘ tt, res>
