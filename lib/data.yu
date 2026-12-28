@@ -1,43 +1,46 @@
 -- lib/data.yu -- standard algebraic data types for yuta.
--- Signatures follow yuta's bicartesian-closed point-free core:
---   1 (unit), 0 (empty), * (product), + (sum), -> (exponential), bits[n].
+-- Uses arbitrary-precision Nat from `theory NAT` (lib/nat.yu), NOT fixed-width
+-- bits[64].  All numeric types below are defined structurally over Nat.
 theory Data is
   protecting CCC;
+  extending NAT;
 
   -- Booleans: 1 + 1 (inl = false, inr = true).
-  boolFalse : 1 -> (1 + 1) = inl;
-  boolTrue  : 1 -> (1 + 1) = inr;
-  boolNot   : (1 + 1) -> (1 + 1) = case ∘ <inr, inl>;
-  boolAnd   : ((1 + 1) * (1 + 1)) -> (1 + 1);
-  boolOr    : ((1 + 1) * (1 + 1)) -> (1 + 1);
+  type Bool     = 1 + 1;
+  boolFalse     : 1 -> Bool = inl;
+  boolTrue      : 1 -> Bool = inr;
+  boolNot       : Bool -> Bool = case ∘ <inr, inl>;
+  boolAnd       : (Bool * Bool) -> Bool;
+  boolOr        : (Bool * Bool) -> Bool;
 
-  -- Basic numeric & scalar types (represented over bits[64] / pairs / sums).
-  type Nat      = bits[64];
-  type NatPlus  = bits[64];
-  type Int      = bits[64];
-  type IntPlus  = bits[64];
-  type Rat      = bits[64] * bits[64];
-  type Irrat    = bits[64] * bits[64];
-  type Complex  = bits[64] * bits[64];
+  -- Arbitrary-precision numeric tower built on NAT's `Nat`.
+  type NatPlus  = Nat;             -- positive natural (>= 1; invariant: n > 0)
+  type Int      = Nat + Nat;       -- inl n = +n, inr n = -(n + 1)
+  type IntPlus  = NatPlus + NatPlus; -- nonzero integer: inl p = +p, inr p = -p
+  type Rat      = Int * NatPlus;   -- fraction (numerator, positive denominator)
+  type Irrat    = Nat -> Rat;      -- Cauchy sequence of rational approximations
+  type Complex  = Rat * Rat;       -- (real, imaginary)
+
+  -- Text & container types (arbitrary-precision lengths/dimensions).
   type Char     = bits[8];
-  type String   = bits[64] * bits[64]; -- (ptr, len)
-  type Vec      = bits[64] * bits[64]; -- (ptr, len)
-  type Matrix   = bits[64] * (bits[64] * bits[64]); -- (ptr, (rows, cols))
+  type String   = bits[64] * Nat;          -- (utf8 ptr, len)
+  type Vec      = bits[64] * Nat;          -- (elem ptr, len)
+  type Matrix   = bits[64] * (Nat * Nat);  -- (elem ptr, (rows, cols))
 
   -- Constructors & projections.
-  natZero : 1 -> bits[64];
-  natSucc : bits[64] -> bits[64];
-  intNeg  : bits[64] -> bits[64];
-  ratMk   : (bits[64] * bits[64]) -> (bits[64] * bits[64]) = id;
-  ratNum  : (bits[64] * bits[64]) -> bits[64] = fst;
-  ratDen  : (bits[64] * bits[64]) -> bits[64] = snd;
-  cplxMk  : (bits[64] * bits[64]) -> (bits[64] * bits[64]) = id;
-  cplxRe  : (bits[64] * bits[64]) -> bits[64] = fst;
-  cplxIm  : (bits[64] * bits[64]) -> bits[64] = snd;
-  strPtr  : (bits[64] * bits[64]) -> bits[64] = fst;
-  strLen  : (bits[64] * bits[64]) -> bits[64] = snd;
-  vecPtr  : (bits[64] * bits[64]) -> bits[64] = fst;
-  vecLen  : (bits[64] * bits[64]) -> bits[64] = snd;
-  matPtr  : (bits[64] * (bits[64] * bits[64])) -> bits[64] = fst;
-  matRows : (bits[64] * (bits[64] * bits[64])) -> bits[64] = fst ∘ snd;
-  matCols : (bits[64] * (bits[64] * bits[64])) -> bits[64] = snd ∘ snd;
+  natPlusMk  : Nat -> NatPlus = nsucc;
+  intPos     : Nat -> Int = inl;
+  intNeg     : Nat -> Int = inr;
+  ratMk      : (Int * NatPlus) -> Rat = id;
+  ratNum     : Rat -> Int = fst;
+  ratDen     : Rat -> NatPlus = snd;
+  cplxMk     : (Rat * Rat) -> Complex = id;
+  cplxRe     : Complex -> Rat = fst;
+  cplxIm     : Complex -> Rat = snd;
+  strPtr     : String -> bits[64] = fst;
+  strLen     : String -> Nat = snd;
+  vecPtr     : Vec -> bits[64] = fst;
+  vecLen     : Vec -> Nat = snd;
+  matPtr     : Matrix -> bits[64] = fst;
+  matRows    : Matrix -> Nat = fst ∘ snd;
+  matCols    : Matrix -> Nat = snd ∘ snd;
