@@ -33,15 +33,41 @@ static void sb_addf(StrBuf *b,const char *fmt,...){
   char tmp[4096]; va_list ap; va_start(ap,fmt); vsnprintf(tmp,sizeof tmp,fmt,ap); va_end(ap); sb_adds(b,tmp); }
 
 static const char *g_filename="<stdin>";
+static void emitDiagSnippet(const char *file,int line,int col){
+  if(!file||line<=0) return;
+  FILE *f=fopen(file,"rb");
+  if(!f) return;
+  char buf[1024]; int cur=0; int found=0;
+  while(fgets(buf,sizeof buf,f)){
+    cur++;
+    if(cur==line){ found=1; break; }
+  }
+  fclose(f);
+  if(!found) return;
+  size_t len=strlen(buf);
+  while(len>0&&(buf[len-1]=='\n'||buf[len-1]=='\r')) buf[--len]=0;
+  int width=1;
+  for(int n=line;n>=10;n/=10) width++;
+  fprintf(stderr,"%*s--> %s:%d:%d\n",width,"",file,line,col>0?col:1);
+  fprintf(stderr,"%*s |\n",width,"");
+  fprintf(stderr,"%*d | %s\n",width,line,buf);
+  fprintf(stderr,"%*s | ",width,"");
+  int c=col>1?col:1;
+  for(int i=1;i<c;i++) fputc((i-1<(int)len&&buf[i-1]=='\t')?'\t':' ',stderr);
+  fprintf(stderr,"^\n");
+}
 static void die_at(const char *file,int line,int col,const char *fmt,...){
   fprintf(stderr,"%s:%d:%d: error: ",file,line,col);
   va_list ap; va_start(ap,fmt); vfprintf(stderr,fmt,ap); va_end(ap);
-  fputc('\n',stderr); exit(1);
+  fputc('\n',stderr);
+  emitDiagSnippet(file,line,col);
+  exit(1);
 }
 static void warn_at(const char *file,int line,int col,const char *fmt,...){
   fprintf(stderr,"%s:%d:%d: warning: ",file,line,col);
   va_list ap; va_start(ap,fmt); vfprintf(stderr,fmt,ap); va_end(ap);
   fputc('\n',stderr);
+  emitDiagSnippet(file,line,col);
 }
 #define DIE(line,col,...) die_at(g_filename,(line),(col),__VA_ARGS__)
 
