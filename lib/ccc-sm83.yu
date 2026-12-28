@@ -402,7 +402,7 @@ impl CCC for sm83 is
     push bc
     ret
   |;
-  transport : Path A -> A = asm| ret |;
+  transport : Path U A B -> A -> B = asm| ret |;
   cases : (((A * B) -> C) * ((A * D) -> C)) * (A * (B + D)) -> C = asm|
     ld a,(hl)
     inc hl

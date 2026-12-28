@@ -1,0 +1,10 @@
+-- Stage B: interval endpoints, path abstraction/application and erasure.
+-- The path application is used as the printed value, so code generation
+-- must reduce it without emitting a nonexistent path runtime routine.
+theory CubicalCheck is
+  a : bits[8] = utf-8|1|;
+  f : I -> bits[8] = a ∘ unit;
+  p : Path bits[8] (f @ i0) (f @ i1) = <i> f;
+  q : bits[8] = p @ i0;
+  r : Path bits[8] a a = refl a;
+main is put ∘ <stdout ∘ tt, q>

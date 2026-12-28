@@ -50,9 +50,16 @@ static void warn_at(const char *file,int line,int col,const char *fmt,...){
 /* ------------------------------------------------------------ type objects */
 enum { TY_VAR, TY_UNIT, TY_EMPTY, TY_INTERVAL, TY_PROD, TY_SUM, TY_ARROW,
        TY_BITS, TY_INLET, TY_OUTLET, TY_PATH, TY_PI, TY_NATSORT, TY_TAGSORT,
-       TY_EL /* type indexed by a named Nat-sorted constant (stage A) */ };
+       TY_UNIVERSE, TY_TERM, TY_EL /* a type indexed by a closed core term */ };
 typedef struct Ty Ty; typedef struct TyVar TyVar; typedef struct NatVar NatVar; typedef struct TagVar TagVar;
-typedef struct NatExpr NatExpr; typedef struct TagExpr TagExpr;
+typedef struct NatExpr NatExpr; typedef struct TagExpr TagExpr; typedef struct Core Core;
+/* Core is defined after the surface AST.  Type indices deliberately refer
+   to it through pointers: this keeps the type and term representations
+   mutually recursive without duplicating the term language. */
+static Core *cloneCore(Core *e);
+static Core *normaliseCore(Core *e);
+static int coreTermsEqual(Core *a,Core *b);
+static void prettyCore(StrBuf *b,Core *e);
 struct TyVar { int id; int rigid; Ty *link; char *name; };
 struct NatVar { int id; int rigid; NatExpr *link; char *name; };
 struct TagVar { int id; int rigid; TagExpr *link; char *name; };
@@ -63,7 +70,11 @@ struct TagExpr { int kind; char *lit; TagVar *var; };
 struct Ty {
   int kind; TyVar *var; Ty *a,*b; NatExpr *nat; TagExpr *tag;
   Ty *binderTy; NatVar *piNat; TagVar *piTag; Ty *body; /* TY_PI */
-  char *elName; /* TY_EL: name of the indexing constant */
+  char *elName; /* legacy TY_EL spelling; resolved to term before checking */
+  Core *term;   /* TY_TERM/TY_EL index, and TY_PATH left endpoint */
+  Core *termB;  /* TY_PATH right endpoint */
+  Ty *typeA,*typeB; /* Path U A B: endpoints are types in the universe */
+  int line,col; /* source location for deferred index resolution */
 };
 static int g_nextTyVar=1, g_nextNatVar=1, g_nextTagVar=1;
 static TyVar *newTyVar(const char *name,int rigid){ TyVar *v=xmalloc(sizeof *v); memset(v,0,sizeof *v); v->id=g_nextTyVar++; v->rigid=rigid; v->name=xstrdup(name?name:""); return v; }
@@ -83,12 +94,18 @@ static Ty *mkTagged(int kind,TagExpr *tg){ Ty *t=mkTy(kind); t->tag=tg; return t
 static Ty *tyUnit(void){ return mkTy(TY_UNIT); }
 static Ty *tyEmpty(void){ return mkTy(TY_EMPTY); }
 static Ty *tyInterval(void){ return mkTy(TY_INTERVAL); }
+static Ty *tyUniverse(void){ return mkTy(TY_UNIVERSE); }
 static Ty *tyNatSort(void){ return mkTy(TY_NATSORT); }
 static Ty *tyEl(const char *name){ Ty *t=mkTy(TY_EL); t->elName=xstrdup(name); return t; }
+static Ty *tyElTerm(Core *term){ Ty *t=mkTy(TY_EL); t->term=term; return t; }
 static Ty *tyTagSort(void){ return mkTy(TY_TAGSORT); }
 
 static Ty *resolveTy(Ty *t){ int guard=0; while(t && t->kind==TY_VAR && t->var->link){ if(++guard>100000) break; t=t->var->link; } return t; }
 static TagExpr *resolveTag(TagExpr *e){ int guard=0; while(e && e->kind==TK_TAGVAR && e->var->link){ if(++guard>100000) break; e=e->var->link; } return e; }
+static int isUniversePath(Ty *t){
+  t=resolveTy(t); if(!t||t->kind!=TY_PATH) return 0;
+  Ty *carrier=resolveTy(t->a); return carrier&&carrier->kind==TY_UNIVERSE;
+}
 
 /* --- cloning types with variable maps --- */
 typedef struct { void **src; void **dst; int n,cap; } PtrMap;
@@ -99,12 +116,16 @@ static Ty *cloneTy(CloneCtx *c,Ty *t);
 static NatExpr *cloneNat(CloneCtx *c,NatExpr *e){
   if(!e) return NULL;
   if(e->kind==NK_LIT) return mkNatLit(e->lit);
-  if(e->kind==NK_VAR){ void *d=mapGet(&c->nat,e->var); NatVar *v=d?(NatVar*)d:e->var; return mkNatVarE(v); }
+  if(e->kind==NK_VAR){
+    if(e->var->link) return cloneNat(c,e->var->link);
+    void *d=mapGet(&c->nat,e->var); NatVar *v=d?(NatVar*)d:e->var; return mkNatVarE(v);
+  }
   return mkNatBin(e->kind,cloneNat(c,e->a),cloneNat(c,e->b));
 }
 static TagExpr *cloneTag(CloneCtx *c,TagExpr *e){
   if(!e) return NULL;
   if(e->kind==TK_LITTAG) return mkTagLit(e->lit);
+  if(e->var->link) return cloneTag(c,e->var->link);
   void *d=mapGet(&c->tag,e->var); TagVar *v=d?(TagVar*)d:e->var; return mkTagVarE(v);
 }
 static Ty *cloneTy(CloneCtx *c,Ty *t){
@@ -116,7 +137,8 @@ static Ty *cloneTy(CloneCtx *c,Ty *t){
   }
   Ty *r=mkTy(t->kind); *r=*t;
   if(t->kind==TY_PROD||t->kind==TY_SUM||t->kind==TY_ARROW){ r->a=cloneTy(c,t->a); r->b=cloneTy(c,t->b); }
-  else if(t->kind==TY_PATH){ r->a=cloneTy(c,t->a); }
+  else if(t->kind==TY_PATH){ r->a=cloneTy(c,t->a); r->term=cloneCore(t->term); r->termB=cloneCore(t->termB); r->typeA=cloneTy(c,t->typeA); r->typeB=cloneTy(c,t->typeB); }
+  else if(t->kind==TY_TERM||t->kind==TY_EL){ r->term=cloneCore(t->term); }
   else if(t->kind==TY_BITS){ r->nat=cloneNat(c,t->nat); }
   else if(t->kind==TY_INLET||t->kind==TY_OUTLET){ r->tag=cloneTag(c,t->tag); }
   else if(t->kind==TY_PI){
@@ -172,7 +194,10 @@ static void collectVars(Ty *t,SchemeVars *s,NatVar **exN,int nExN,TagVar **exG,i
   case TY_PROD: case TY_SUM: case TY_ARROW:
     collectVars(t->a,s,exN,nExN,exG,nExG,exT,nExT);
     collectVars(t->b,s,exN,nExN,exG,nExG,exT,nExT); return;
-  case TY_PATH: collectVars(t->a,s,exN,nExN,exG,nExG,exT,nExT); return;
+  case TY_PATH:
+    collectVars(t->a,s,exN,nExN,exG,nExG,exT,nExT);
+    collectVars(t->typeA,s,exN,nExN,exG,nExG,exT,nExT);
+    collectVars(t->typeB,s,exN,nExN,exG,nExG,exT,nExT); return;
   case TY_BITS: collectNatVars(t->nat,s,exN,nExN); return;
   case TY_INLET: case TY_OUTLET: {
     TagExpr *e=t->tag; while(e&&e->kind==TK_TAGVAR&&e->var->link) e=e->var->link;
@@ -236,10 +261,14 @@ static NatExpr *affToNat(Aff *a){
   return r;
 }
 static int affHasVar(Aff *a,NatVar *v){ for(int i=0;i<a->n;i++) if(a->t[i].var==v) return 1; return 0; }
+/* Definitional equality uses the same structural rules as unification but
+   never assigns a variable.  In particular, distinct free variables are
+   not made equal merely to justify a reflexive path. */
+static int g_defEq=0;
 static int unifyNat(NatExpr *ea,NatExpr *eb){
   Aff a=affineOf(ea), b=affineOf(eb);
-  if(a.n==1&&a.konst==0&&a.t[0].coeff==1&&!a.t[0].var->rigid&&!a.t[0].var->link&&!affHasVar(&b,a.t[0].var)){ a.t[0].var->link=affToNat(&b); return 1; }
-  if(b.n==1&&b.konst==0&&b.t[0].coeff==1&&!b.t[0].var->rigid&&!b.t[0].var->link&&!affHasVar(&a,b.t[0].var)){ b.t[0].var->link=affToNat(&a); return 1; }
+  if(!g_defEq&&a.n==1&&a.konst==0&&a.t[0].coeff==1&&!a.t[0].var->rigid&&!a.t[0].var->link&&!affHasVar(&b,a.t[0].var)){ a.t[0].var->link=affToNat(&b); return 1; }
+  if(!g_defEq&&b.n==1&&b.konst==0&&b.t[0].coeff==1&&!b.t[0].var->rigid&&!b.t[0].var->link&&!affHasVar(&a,b.t[0].var)){ b.t[0].var->link=affToNat(&a); return 1; }
   if(a.konst!=b.konst||a.n!=b.n) return 0;
   for(int i=0;i<a.n;i++){
     int ok=0; for(int j=0;j<b.n;j++) if(b.t[j].var==a.t[i].var&&b.t[j].coeff==a.t[i].coeff) ok=1;
@@ -251,8 +280,8 @@ static int unifyTag(TagExpr *ea,TagExpr *eb){
   ea=resolveTag(ea); eb=resolveTag(eb);
   if(ea==eb) return 1;
   if(ea->kind==TK_TAGVAR&&eb->kind==TK_TAGVAR&&ea->var==eb->var) return 1;
-  if(ea->kind==TK_TAGVAR&&!ea->var->rigid&&!ea->var->link){ ea->var->link=eb; return 1; }
-  if(eb->kind==TK_TAGVAR&&!eb->var->rigid&&!eb->var->link){ eb->var->link=ea; return 1; }
+  if(!g_defEq&&ea->kind==TK_TAGVAR&&!ea->var->rigid&&!ea->var->link){ ea->var->link=eb; return 1; }
+  if(!g_defEq&&eb->kind==TK_TAGVAR&&!eb->var->rigid&&!eb->var->link){ eb->var->link=ea; return 1; }
   if(ea->kind==TK_LITTAG&&eb->kind==TK_LITTAG) return strcmp(ea->lit,eb->lit)==0;
   return 0;
 }
@@ -262,7 +291,7 @@ static int tyOccurs(TyVar *v,Ty *t){
   switch(t->kind){
    case TY_VAR: return t->var==v;
    case TY_PROD: case TY_SUM: case TY_ARROW: return tyOccurs(v,t->a)||tyOccurs(v,t->b);
-   case TY_PATH: return tyOccurs(v,t->a);
+   case TY_PATH: return tyOccurs(v,t->a)||tyOccurs(v,t->typeA)||tyOccurs(v,t->typeB);
    case TY_PI: { Ty *bt=resolveTy(t->binderTy); if(bt&&bt->kind==TY_VAR&&bt->var==v) return 1; return tyOccurs(v,t->body); }
    case TY_BITS: return 0; /* nat vars are a different sort */
    default: return 0;
@@ -276,20 +305,44 @@ static int unifyTyInner(Ty *a,Ty *b){
   if(a==b) return 1;
   if(a->kind==TY_VAR&&b->kind==TY_VAR&&a->var==b->var) return 1;
   if(a->kind==TY_VAR){
+    if(g_defEq) return 0;
     if(b->kind==TY_VAR&&!b->var->rigid&&!b->var->link){ if(tyOccurs(b->var,a)) return 0; b->var->link=a; return 1; }
     if(!a->var->rigid&&!a->var->link){ if(tyOccurs(a->var,b)) return 0; a->var->link=b; return 1; }
     return 0;
   }
   if(b->kind==TY_VAR){
+    if(g_defEq) return 0;
     if(!b->var->rigid&&!b->var->link){ if(tyOccurs(b->var,a)) return 0; b->var->link=a; return 1; }
     return 0;
   }
   if(a->kind!=b->kind) return 0;
   switch(a->kind){
-   case TY_UNIT: case TY_EMPTY: case TY_INTERVAL: case TY_NATSORT: case TY_TAGSORT: return 1;
-   case TY_EL: return strcmp(a->elName,b->elName)==0;
+   case TY_UNIT: case TY_EMPTY: case TY_INTERVAL: case TY_NATSORT: case TY_TAGSORT: case TY_UNIVERSE: return 1;
+   case TY_TERM: return coreTermsEqual(a->term,b->term);
+   case TY_EL:
+     if(a->term||b->term) return coreTermsEqual(a->term,b->term);
+     return a->elName&&b->elName&&strcmp(a->elName,b->elName)==0;
    case TY_PROD: case TY_SUM: case TY_ARROW: return unifyTyInner(a->a,b->a)&&unifyTyInner(a->b,b->b);
-   case TY_PATH: return unifyTyInner(a->a,b->a);
+   case TY_PATH: {
+     if(!unifyTyInner(a->a,b->a)) return 0;
+     int au=isUniversePath(a), bu=isUniversePath(b);
+     if(au!=bu) return 0;
+     if(au){
+       int ac=(a->typeA!=NULL)||(a->typeB!=NULL), bc=(b->typeA!=NULL)||(b->typeB!=NULL);
+       if(ac&&bc){
+         if(!a->typeA||!a->typeB||!b->typeA||!b->typeB) return 0;
+         return unifyTyInner(a->typeA,b->typeA)&&unifyTyInner(a->typeB,b->typeB);
+       }
+       /* An entirely open Path U is the legacy unspecified-endpoint form. */
+       return !(ac!=bc);
+     }
+     int ac=(a->term!=NULL)||(a->termB!=NULL), bc=(b->term!=NULL)||(b->termB!=NULL);
+     if(ac&&bc){
+       if(!a->term||!a->termB||!b->term||!b->termB) return 0;
+       return coreTermsEqual(a->term,b->term)&&coreTermsEqual(a->termB,b->termB);
+     }
+     return !(ac!=bc);
+   }
    case TY_BITS: return unifyNat(a->nat,b->nat);
    case TY_INLET: case TY_OUTLET: return unifyTag(a->tag,b->tag);
    case TY_PI: {
@@ -306,6 +359,65 @@ static int unifyTyInner(Ty *a,Ty *b){
   }
 }
 static int unifyTy(Ty *a,Ty *b){ return unifyTyInner(a,b); }
+static int typesDefEq(Ty *a,Ty *b){
+  int saved=g_defEq; g_defEq=1;
+  int ok=unifyTyInner(a,b);
+  g_defEq=saved;
+  return ok;
+}
+
+/* A read-only unification query for choosing between a morphism and a
+   closed value reading of a name.  All variables are cloned first: trying
+   unification directly would otherwise change the shared elaboration state. */
+static void queryMapNat(NatExpr *e,CloneCtx *c){
+  if(!e) return;
+  if(e->kind==NK_VAR){
+    if(e->var->link){ queryMapNat(e->var->link,c); return; }
+    if(!mapGet(&c->nat,e->var)) mapPut(&c->nat,e->var,newNatVar(e->var->name,e->var->rigid));
+    return;
+  }
+  queryMapNat(e->a,c); queryMapNat(e->b,c);
+}
+static void queryMapTag(TagExpr *e,CloneCtx *c){
+  if(!e) return;
+  if(e->kind==TK_TAGVAR){
+    if(e->var->link){ queryMapTag(e->var->link,c); return; }
+    if(!mapGet(&c->tag,e->var)) mapPut(&c->tag,e->var,newTagVar(e->var->name,e->var->rigid));
+    return;
+  }
+}
+static void queryMapType(Ty *t,CloneCtx *c){
+  if(!t) return;
+  if(t->kind==TY_VAR){
+    if(t->var->link){ queryMapType(t->var->link,c); return; }
+    if(!mapGet(&c->ty,t->var)) mapPut(&c->ty,t->var,newTyVar(t->var->name,t->var->rigid));
+    return;
+  }
+  switch(t->kind){
+   case TY_PROD: case TY_SUM: case TY_ARROW:
+     queryMapType(t->a,c); queryMapType(t->b,c); break;
+   case TY_PATH:
+     queryMapType(t->a,c); queryMapType(t->typeA,c); queryMapType(t->typeB,c); break;
+   case TY_TERM: case TY_EL: break;
+   case TY_PI:
+     queryMapType(t->binderTy,c); queryMapType(t->body,c);
+     if(t->piNat) queryMapNat(mkNatVarE(t->piNat),c);
+     if(t->piTag) queryMapTag(mkTagVarE(t->piTag),c);
+     break;
+   case TY_BITS: queryMapNat(t->nat,c); break;
+   case TY_INLET: case TY_OUTLET: queryMapTag(t->tag,c); break;
+   default: break;
+  }
+}
+static int morphNamePossible(Ty *Tr,Ty *ctx,Ty *hint){
+  CloneCtx c; memset(&c,0,sizeof c); c.piRigid=1;
+  queryMapType(Tr,&c); queryMapType(ctx,&c); queryMapType(hint,&c);
+  Ty *t=cloneTy(&c,Tr), *d=cloneTy(&c,ctx), *h=cloneTy(&c,hint);
+  if(!t||!d) return 0;
+  int ok=unifyTyInner(t->a,d);
+  if(ok&&hint) ok=unifyTyInner(t->b,h);
+  return ok;
+}
 
 /* --- type pretty printing (for errors) --- */
 static void prettyNat(StrBuf *b,NatExpr *e){
@@ -324,7 +436,12 @@ static void prettyTy(StrBuf *b,Ty *t){
    case TY_INTERVAL: sb_adds(b,"I"); return;
    case TY_NATSORT: sb_adds(b,"nat"); return;
    case TY_TAGSORT: sb_adds(b,"tag"); return;
-   case TY_EL: sb_adds(b,"El["); sb_adds(b,t->elName); sb_adds(b,"]"); return;
+   case TY_UNIVERSE: sb_adds(b,"U"); return;
+   case TY_TERM: sb_adds(b,"term("); prettyCore(b,t->term); sb_adds(b,")"); return;
+   case TY_EL:
+     if(t->term){ sb_adds(b,"El("); prettyCore(b,t->term); sb_adds(b,")"); }
+     else { sb_adds(b,"El["); sb_adds(b,t->elName?t->elName:"?"); sb_adds(b,"]"); }
+     return;
    case TY_PROD: sb_adds(b,"("); prettyTy(b,t->a); sb_adds(b," * "); prettyTy(b,t->b); sb_adds(b,")"); return;
    case TY_SUM: sb_adds(b,"("); prettyTy(b,t->a); sb_adds(b," + "); prettyTy(b,t->b); sb_adds(b,")"); return;
    case TY_ARROW: sb_adds(b,"("); prettyTy(b,t->a); sb_adds(b," -> "); prettyTy(b,t->b); sb_adds(b,")"); return;
@@ -334,7 +451,13 @@ static void prettyTy(StrBuf *b,Ty *t){
      TagExpr *e=resolveTag(t->tag);
      if(e&&e->kind==TK_LITTAG) sb_adds(b,e->lit); else if(e&&e->var) sb_adds(b,e->var->name);
      sb_adds(b,"]"); return; }
-   case TY_PATH: sb_adds(b,"Path "); prettyTy(b,t->a); return;
+   case TY_PATH:
+     sb_adds(b,"Path "); prettyTy(b,t->a);
+     if(t->typeA){ sb_adds(b," "); prettyTy(b,t->typeA); }
+     if(t->typeB){ sb_adds(b," "); prettyTy(b,t->typeB); }
+     if(t->term){ sb_adds(b," "); prettyCore(b,t->term); }
+     if(t->termB){ sb_adds(b," "); prettyCore(b,t->termB); }
+     return;
    case TY_PI: sb_adds(b,"(pi) "); prettyTy(b,t->body); return;
   }
 }
@@ -342,7 +465,7 @@ static char *tyToString(Ty *t){ StrBuf b; sb_init(&b); prettyTy(&b,t); return b.
 static int shareableTy(Ty *t){
   t=resolveTy(t); if(!t) return 1;
   switch(t->kind){
-   case TY_UNIT: case TY_EMPTY: case TY_INTERVAL: case TY_BITS: case TY_NATSORT: case TY_TAGSORT: case TY_VAR: case TY_EL: return 1;
+   case TY_UNIT: case TY_EMPTY: case TY_INTERVAL: case TY_BITS: case TY_NATSORT: case TY_TAGSORT: case TY_UNIVERSE: case TY_VAR: case TY_TERM: case TY_EL: return 1;
    case TY_INLET: case TY_OUTLET: return 0;
    case TY_PROD: case TY_SUM: return shareableTy(t->a)&&shareableTy(t->b);
    case TY_PATH: return shareableTy(t->a);
@@ -353,7 +476,7 @@ static int shareableTy(Ty *t){
 }
 
 /* ------------------------------------------------------------- surface AST */
-enum { SA_NAME, SA_LAM, SA_APP, SA_PAIR, SA_CASE, SA_COMP, SA_LIT, SA_ASM, SA_BITSCONST, SA_MIXFIX };
+enum { SA_NAME, SA_LAM, SA_APP, SA_PAIR, SA_CASE, SA_COMP, SA_LIT, SA_ASM, SA_BITSCONST, SA_MIXFIX, SA_PATHLAM, SA_TYPE };
 typedef struct Pattern Pattern;
 struct Pattern { int isPair; char *name; Pattern *l,*r; };
 typedef struct Expr Expr;
@@ -368,15 +491,33 @@ struct Expr {
   long long bitsN; unsigned long long bitsW; /* SA_BITSCONST */
   Ty *litType;         /* set on elaborated literal roots */
   Ty *resTy; Ty *ctxTy; int mode; int symIdx; /* combinatory checker annotations */
+  Ty *typeValue;       /* SA_TYPE: the type denoted by this expression */
+  struct TypeAST *typeAst;
+  int binderId;        /* bound surface variable (for path abstraction) */
+  int pathApp;         /* SA_COMP written with @ rather than ∘ */
 };
-static Expr *mkExpr(int kind,int line,int col){ Expr *e=xmalloc(sizeof *e); memset(e,0,sizeof *e); e->kind=kind; e->line=line; e->col=col; e->symIdx=-1; return e; }
+static Expr *mkExpr(int kind,int line,int col){ Expr *e=xmalloc(sizeof *e); memset(e,0,sizeof *e); e->kind=kind; e->line=line; e->col=col; e->symIdx=-1; e->binderId=-1; return e; }
 static Expr *mkNameE(const char *n,int line,int col){ Expr *e=mkExpr(SA_NAME,line,col); e->name=xstrdup(n); return e; }
 static Expr *mkBinE(int kind,Expr *a,Expr *b,int line,int col){ Expr *e=mkExpr(kind,line,col); e->a=a; e->b=b; return e; }
 static Expr *mkMixE(const char *pat,Expr **args,int nargs,int line,int col){ Expr *e=mkExpr(SA_MIXFIX,line,col); e->name=xstrdup(pat); e->args=args; e->nargs=nargs; return e; }
+static Expr *cloneExpr(Expr *e){
+  if(!e) return NULL;
+  Expr *r=mkExpr(e->kind,e->line,e->col); *r=*e;
+  if(e->name) r->name=xstrdup(e->name);
+  if(e->tag) r->tag=xstrdup(e->tag);
+  if(e->raw) r->raw=xstrndup2(e->raw,e->rawlen);
+  if(e->asmText) r->asmText=xstrdup(e->asmText);
+  r->a=cloneExpr(e->a); r->b=cloneExpr(e->b);
+  if(e->nargs>0){
+    r->args=xmalloc(sizeof(Expr*)*(size_t)e->nargs);
+    for(int i=0;i<e->nargs;i++) r->args[i]=cloneExpr(e->args[i]);
+  }
+  return r;
+}
 
 /* type AST */
 enum { TA_VAR, TA_UNIT, TA_EMPTY, TA_INTERVAL, TA_PROD, TA_SUM, TA_ARROW, TA_BITS,
-       TA_INLET, TA_OUTLET, TA_PATH, TA_PI, TA_HOLE, TA_SORT, TA_EL };
+       TA_INLET, TA_OUTLET, TA_PATH, TA_PI, TA_HOLE, TA_SORT, TA_EL, TA_UNIVERSE };
 enum { NKAST_LIT, NKAST_VAR, NKAST_ADD, NKAST_MUL };
 typedef struct NatAST NatAST;
 struct NatAST { int kind; long long lit; char *name; NatAST *a,*b; };
@@ -384,6 +525,9 @@ typedef struct TypeAST TypeAST;
 struct TypeAST {
   int kind; char *name; TypeAST *a,*b; NatAST *nat; char *tag;
   char *binderName; TypeAST *binderTy; int binderSort; /* 1 nat 2 tag 3 I, 0 type */
+  Expr *index,*indexB; /* term indices for El and endpoints for Path */
+  TypeAST *typeIndex,*typeIndexB; /* Path U A B */
+  int pathUniverse;
 };
 static TypeAST *mkTAST(int kind){ TypeAST *t=xmalloc(sizeof *t); memset(t,0,sizeof *t); t->kind=kind; return t; }
 static NatAST *mkNatAST(int kind){ NatAST *t=xmalloc(sizeof *t); memset(t,0,sizeof *t); t->kind=kind; return t; }
@@ -402,6 +546,7 @@ static AsmBlockLayer *g_headers=NULL; static int g_nHeaders=0,g_capHeaders=0;
 static AsmBlockLayer *g_footers=NULL; static int g_nFooters=0,g_capFooters=0;
 static TypeAlias *g_aliases=NULL; static int g_nAliases=0,g_capAliases=0;
 static Expr *g_mainExpr=NULL; static int g_mainLine=0,g_mainCol=0; static int g_nMains=0;
+static const char *g_mainFile=NULL;
 static char *g_arch="x86_64";
 
 #define PUSH(arr,n,cap,item) do{ if((n)>=(cap)){(cap)=(cap)?(cap)*2:8; (arr)=xrealloc((arr),(cap)*sizeof *(arr));} (arr)[(n)++]=(item); }while(0)
@@ -742,6 +887,16 @@ static char *parseTagName(void){
   DIE(g_scLine,g_scCol,"expected tag name, found %s",scDescribe());
   return NULL;
 }
+/* A path endpoint is a term, not a type.  Parse one factor at a time so
+   that `Path A a b` means two endpoints rather than the composition `a b`.
+   Parentheses allow a full point-free term as an endpoint. */
+static int scTermEndpointAhead(void){
+  ScSave sv=scSave(); scSkipWs();
+  unsigned char c=scCur();
+  int start=scIsIdentStart(c)||c=='('||c=='<'||c=='[';
+  int ok=start&&scFactorStart()&&!scArrowAhead()&&c!='='&&c!=';'&&c!='\n';
+  scRestore(sv); return ok;
+}
 static TypeAST *parseTypeAtom(void){
   scSkipWs();
   int line=g_scLine,col=g_scCol;
@@ -779,9 +934,41 @@ static TypeAST *parseTypeAtom(void){
       }
       scRestore(sv);
     }
-    if(strcmp(id,"Path")==0){ TypeAST *r=mkTAST(TA_PATH); r->a=parseTypeAtom(); return r; }
-    if(strcmp(id,"El")==0){ TypeAST *r=mkTAST(TA_EL); scSkipWs(); r->name=scReadIdentRun(); return r; }
+    if(strcmp(id,"Path")==0){
+      TypeAST *r=mkTAST(TA_PATH);
+      ScSave carrierSv=scSave(); scSkipWs();
+      if(scIdentAhead("U")){
+        (void)scReadIdentRun(); r->a=mkTAST(TA_UNIVERSE); r->pathUniverse=1;
+        if(scTermEndpointAhead()){
+          r->typeIndex=parseTypeAtom();
+          if(!scTermEndpointAhead()) DIE(g_scLine,g_scCol,"Path U needs both type endpoints (Path U A B)");
+          r->typeIndexB=parseTypeAtom();
+        }
+        return r;
+      }
+      scRestore(carrierSv);
+      r->a=parseTypeAtom();
+      if(scTermEndpointAhead()){
+        r->index=parseFactor();
+        if(!scTermEndpointAhead()) DIE(g_scLine,g_scCol,"Path needs both endpoints (Path A a b)");
+        r->indexB=parseFactor();
+      }
+      return r;
+    }
+    if(strcmp(id,"El")==0){
+      TypeAST *r=mkTAST(TA_EL); scSkipWs();
+      if(scCur()=='('){
+        scAdv(); g_depth++; scSkipWs();
+        r->index=parseChain(); scSkipWs(); g_depth--;
+        scExpectChar(')',"')' after El term index");
+      } else {
+        if(!scIsIdentStart(scCur())) DIE(g_scLine,g_scCol,"expected term after El");
+        r->name=scReadIdentRun(); /* backwards-compatible El N spelling */
+      }
+      return r;
+    }
     if(strcmp(id,"I")==0) return mkTAST(TA_INTERVAL);
+    if(strcmp(id,"U")==0) return mkTAST(TA_UNIVERSE);
     TypeAST *r=mkTAST(TA_VAR); r->name=id; return r;
   }
   DIE(line,col,"expected type, found %s",scDescribe());
@@ -876,6 +1063,16 @@ static Expr *parseFactor(void){
   scSkipWs();
   int line=g_scLine,col=g_scCol;
   unsigned char c=scCur();
+  if(scIsIdentStart(c)){
+    ScSave typeSv=scSave(); char *id=scReadIdentRun(); scSkipWs();
+    if(strcmp(id,"type")==0&&scCur()=='('){
+      scAdv(); g_depth++; scSkipWs();
+      TypeAST *ta=parseType(); scSkipWs(); g_depth--;
+      scExpectChar(')',"')' after type(...)");
+      Expr *te=mkExpr(SA_TYPE,line,col); te->typeAst=ta; return te;
+    }
+    scRestore(typeSv);
+  }
   if(c=='('){
     scAdv();
     int savedStops=g_nStops; g_nStops=0;
@@ -886,6 +1083,19 @@ static Expr *parseFactor(void){
     return e;
   }
   if(c=='<'){
+    /* <i> t is path abstraction.  The ordinary pair form <f, g> remains
+       unchanged; the lookahead only commits when a single identifier is
+       followed by '>'. */
+    ScSave pathSv=scSave();
+    scAdv(); scSkipWs();
+    if(scIsIdentStart(scCur())){
+      char *bid=scReadIdentRun(); scSkipWs();
+      if(scCur()=='>'){
+        scAdv(); scSkipWs();
+        Expr *lam=mkExpr(SA_PATHLAM,line,col); lam->name=bid; lam->a=parseChain(); return lam;
+      }
+    }
+    scRestore(pathSv);
     scAdv();
     int savedStops=g_nStops; g_nStops=0;
     g_depth++; scSkipWs();
@@ -967,9 +1177,11 @@ static Expr *parseChain(void){
     if(scAtStop()) break;                           /* next chunk belongs to an outer mixfix hole */
     if(scCompAhead()){
       int line=g_scLine,col=g_scCol;
+      int isPathApp=(scCur()=='@');
       scEatComp(); scSkipWsAll();
       Expr *r=parseChain();
-      return mkBinE(SA_COMP,left,r,line,col);
+      Expr *comp=mkBinE(SA_COMP,left,r,line,col); comp->pathApp=isPathApp;
+      return comp;
     }
     {
       Expr *m=NULL; int rest=0;
@@ -1115,7 +1327,7 @@ static void parseProgram(void){
       (void)scReadIdentRun(); scSkipWsAll();
       scExpectKw("is"); scSkipWsAll();
       if(g_nMains>0) DIE(line,col,"duplicate 'main' layer");
-      g_nMains++; g_mainLine=line; g_mainCol=col; g_mainExpr=parseExpr();
+      g_nMains++; g_mainLine=line; g_mainCol=col; g_mainFile=g_filename; g_mainExpr=parseExpr();
       if(scCur()==';') scAdv();
     } else {
       DIE(line,col,"expected layer ('theory', 'impl', 'elaborate', 'header', 'footer' or 'main'), found %s",scDescribe());
@@ -1128,9 +1340,14 @@ static TypeAlias *findAlias(const char *name){ for(int i=0;i<g_nAliases;i++) if(
 static TypeAST *cloneTAST(TypeAST *t);
 static NatAST *cloneNatAST(NatAST *n){ if(!n) return NULL; NatAST *r=mkNatAST(n->kind); *r=*n; r->a=cloneNatAST(n->a); r->b=cloneNatAST(n->b); if(n->name) r->name=xstrdup(n->name); return r; }
 static TypeAST *cloneTAST(TypeAST *t){
-  if(!t) return NULL; TypeAST *r=mkTAST(t->kind); *r=*t;
+  if(!t) return NULL;
+  TypeAST *r=mkTAST(t->kind); *r=*t;
   r->a=cloneTAST(t->a); r->b=cloneTAST(t->b); r->binderTy=cloneTAST(t->binderTy); r->nat=cloneNatAST(t->nat);
-  if(t->name) r->name=xstrdup(t->name); if(t->tag) r->tag=xstrdup(t->tag); if(t->binderName) r->binderName=xstrdup(t->binderName);
+  r->index=cloneExpr(t->index); r->indexB=cloneExpr(t->indexB);
+  r->typeIndex=cloneTAST(t->typeIndex); r->typeIndexB=cloneTAST(t->typeIndexB);
+  if(t->name) r->name=xstrdup(t->name);
+  if(t->tag) r->tag=xstrdup(t->tag);
+  if(t->binderName) r->binderName=xstrdup(t->binderName);
   return r;
 }
 static int nameInList(char **list,int n,const char *s){ for(int i=0;i<n;i++) if(strcmp(list[i],s)==0) return 1; return 0; }
@@ -1145,7 +1362,7 @@ static TypeAST *expandAliases(TypeAST *t,char **bound,int nBound,char **stack,in
     }
     return t;
   }
-  TypeAST *r=t;
+  TypeAST *r=cloneTAST(t);
   if(t->kind==TA_PI){
     char *nb[128]; int nn=0; for(int i=0;i<nBound&&nn<128;i++) nb[nn++]=bound[i];
     if(t->binderName&&nn<128) nb[nn++]=t->binderName;
@@ -1155,6 +1372,8 @@ static TypeAST *expandAliases(TypeAST *t,char **bound,int nBound,char **stack,in
   }
   if(t->a) r->a=expandAliases(t->a,bound,nBound,stack,nStack,line,col);
   if(t->b) r->b=expandAliases(t->b,bound,nBound,stack,nStack,line,col);
+  if(t->typeIndex) r->typeIndex=expandAliases(t->typeIndex,bound,nBound,stack,nStack,line,col);
+  if(t->typeIndexB) r->typeIndexB=expandAliases(t->typeIndexB,bound,nBound,stack,nStack,line,col);
   if(t->binderTy) r->binderTy=expandAliases(t->binderTy,bound,nBound,stack,nStack,line,col);
   return r;
 }
@@ -1164,7 +1383,6 @@ typedef struct { char *name; int kind; /*1 nat 2 tag 3 ty*/ NatVar *nat; TagVar 
 static ConvBind g_convScope[128]; static int g_nConvScope=0;
 static long long g_elabLen=-1;
 static ConvBind *convLookup(const char *name){ for(int i=g_nConvScope-1;i>=0;i--) if(strcmp(g_convScope[i].name,name)==0) return &g_convScope[i]; return NULL; }
-static Ty *convertType(TypeAST *t);
 typedef struct { char *name; TyVar *tv; NatVar *nv; TagVar *gv; } FreeVarEnt;
 static FreeVarEnt g_freeVars[512]; static int g_nFreeVars=0;
 static FreeVarEnt *freeVarEnt(const char *name){
@@ -1187,6 +1405,8 @@ static NatExpr *convertNat(NatAST *n,int line,int col){
   }
   return mkNatBin(n->kind==NKAST_ADD?NK_ADD:NK_MUL,convertNat(n->a,line,col),convertNat(n->b,line,col));
 }
+static Core *indexFromExpr(Expr *e,int line,int col);
+static Core *makeTypeValue(Ty *t,int line,int col);
 static Ty *convertTypeBind(TypeAST *t,int line,int col);
 static Ty *convertTypeBind(TypeAST *t,int line,int col){
   (void)line;(void)col;
@@ -1198,11 +1418,19 @@ static Ty *convertTypeBind(TypeAST *t,int line,int col){
    case TA_UNIT: return tyUnit();
    case TA_EMPTY: return tyEmpty();
    case TA_INTERVAL: return tyInterval();
+   case TA_UNIVERSE: return tyUniverse();
    case TA_HOLE: return mkVarTy(newTyVar("%t",0));
    case TA_PROD: { Ty *r=mkBin(TY_PROD,convertTypeBind(t->a,line,col),convertTypeBind(t->b,line,col)); return r; }
    case TA_SUM: { Ty *r=mkBin(TY_SUM,convertTypeBind(t->a,line,col),convertTypeBind(t->b,line,col)); return r; }
    case TA_ARROW: { Ty *r=mkBin(TY_ARROW,convertTypeBind(t->a,line,col),convertTypeBind(t->b,line,col)); return r; }
-   case TA_PATH: { Ty *r=mkBin(TY_PATH,convertTypeBind(t->a,line,col),NULL); return r; }
+   case TA_PATH: {
+     Ty *r=mkBin(TY_PATH,convertTypeBind(t->a,line,col),NULL);
+     r->line=line; r->col=col;
+     if(t->index) r->term=indexFromExpr(t->index,line,col);
+     if(t->indexB) r->termB=indexFromExpr(t->indexB,line,col);
+     if(t->typeIndex) r->typeA=convertTypeBind(t->typeIndex,line,col);
+     if(t->typeIndexB) r->typeB=convertTypeBind(t->typeIndexB,line,col);
+     return r; }
    case TA_BITS: return mkBitsNat(convertNat(t->nat,line,col));
    case TA_INLET: case TA_OUTLET: {
      ConvBind *b=convLookup(t->tag);
@@ -1232,11 +1460,12 @@ static Ty *convertTypeBind(TypeAST *t,int line,int col){
      (void)pi;
      return pi; }
    case TA_SORT: return tyNatSort();
-   case TA_EL: return tyEl(t->name);
+   case TA_EL: {
+     Ty *r=t->index?tyElTerm(indexFromExpr(t->index,line,col)):tyEl(t->name);
+     r->line=line; r->col=col; return r; }
    default: die_at(g_filename,line,col,"internal: bad type AST"); return NULL;
   }
 }
-static Ty *convertType(TypeAST *t){ freeVarsReset(); return convertTypeBind(t,1,1); }
 static Ty *convertTypeAt(TypeAST *t,int line,int col){ freeVarsReset(); return convertTypeBind(t,line,col); }
 
 /* ------------------------------------------------------------- symbols */
@@ -1257,6 +1486,7 @@ static Symbol *symNew(const char *name){
 }
 static Symbol *symFind(const char *name){ for(int i=0;i<g_nSyms;i++) if(strcmp(g_syms[i].name,name)==0) return &g_syms[i]; return NULL; }
 static int symIndex(Symbol *s){ return (int)(s-g_syms); }
+
 /* alpha-equality of two schemes (different var objects, same structure) */
 static int schemeVarsEq(Ty *a,Ty *b,PtrMap *tm,PtrMap *nm,PtrMap *gm);
 static int schemeVarsEq(Ty *a,Ty *b,PtrMap *tm,PtrMap *nm,PtrMap *gm){
@@ -1265,8 +1495,29 @@ static int schemeVarsEq(Ty *a,Ty *b,PtrMap *tm,PtrMap *nm,PtrMap *gm){
   switch(a->kind){
    case TY_VAR: { void *d=mapGet(tm,a->var); if(d) return d==b->var; mapPut(tm,a->var,b->var); return 1; }
    case TY_PROD: case TY_SUM: case TY_ARROW: return schemeVarsEq(a->a,b->a,tm,nm,gm)&&schemeVarsEq(a->b,b->b,tm,nm,gm);
-   case TY_PATH: return schemeVarsEq(a->a,b->a,tm,nm,gm);
-   case TY_EL: return strcmp(a->elName,b->elName)==0;
+   case TY_PATH: {
+     if(!schemeVarsEq(a->a,b->a,tm,nm,gm)) return 0;
+     int au=isUniversePath(a), bu=isUniversePath(b);
+     if(au!=bu) return 0;
+     if(au){
+       int ac=(a->typeA!=NULL)||(a->typeB!=NULL), bc=(b->typeA!=NULL)||(b->typeB!=NULL);
+       if(ac&&bc){
+         if(!a->typeA||!a->typeB||!b->typeA||!b->typeB) return 0;
+         return schemeVarsEq(a->typeA,b->typeA,tm,nm,gm)&&schemeVarsEq(a->typeB,b->typeB,tm,nm,gm);
+       }
+       return !(ac!=bc);
+     }
+     int ac=(a->term!=NULL)||(a->termB!=NULL), bc=(b->term!=NULL)||(b->termB!=NULL);
+     if(ac&&bc){
+       if(!a->term||!a->termB||!b->term||!b->termB) return 0;
+       return coreTermsEqual(a->term,b->term)&&coreTermsEqual(a->termB,b->termB);
+     }
+     return !(ac!=bc);
+   }
+   case TY_TERM: return coreTermsEqual(a->term,b->term);
+   case TY_EL:
+     if(a->term||b->term) return coreTermsEqual(a->term,b->term);
+     return a->elName&&b->elName&&strcmp(a->elName,b->elName)==0;
    case TY_BITS: {
      Aff x=affineOf(a->nat), y=affineOf(b->nat);
      if(x.konst!=y.konst||x.n!=y.n) return 0;
@@ -1300,7 +1551,8 @@ static int schemeVarsEq(Ty *a,Ty *b,PtrMap *tm,PtrMap *nm,PtrMap *gm){
 static int schemesAlphaEqual(Ty *a,Ty *b){ PtrMap tm,nm,gm; memset(&tm,0,sizeof tm); memset(&nm,0,sizeof nm); memset(&gm,0,sizeof gm); return schemeVarsEq(a,b,&tm,&nm,&gm); }
 
 /* --------------------------------------------------------------- core AST */
-enum { C_VAR, C_CONST, C_ASM, C_BITSCONST, C_LAM, C_APP, C_PAIR, C_CASE, C_UNIT };
+enum { C_VAR, C_CONST, C_ASM, C_BITSCONST, C_LAM, C_APP, C_COMP, C_PAIR, C_CASE, C_UNIT,
+       C_I0, C_I1, C_PATHLAM, C_PATHAPP, C_REFL, C_TYPE };
 typedef struct BinderInfo {
   char *name; Ty *type; NatVar *nat; TagVar *tag;
   int isNat,isTag; /* binder used at nat/tag sort */
@@ -1315,7 +1567,8 @@ struct Core {
   int kind; int line,col;
   Ty *type;
   int binderId;            /* C_VAR */
-  int symIdx;              /* C_CONST */
+  int symIdx;              /* C_CONST (-1 until a deferred index is resolved) */
+  char *symName;           /* C_CONST name, also used for forward type indices */
   char *asmText;           /* C_ASM */
   long long bitsN; unsigned long long bitsW; /* C_BITSCONST */
   Core *a,*b,*c;           /* app f/a; pair a/b; case f/g/s */
@@ -1326,8 +1579,312 @@ struct Core {
   int *captures; int ncap; int capturesDone;
   int queued; char codeLabel[80]; char asmCodeLabel[80]; char asmDataLabel[80]; int asmEmitted;
   Ty *litType;
+  Ty *typeValue;           /* C_TYPE: a type value living in U */
 };
 static Core *mkCore(int kind,int line,int col){ Core *e=xmalloc(sizeof *e); memset(e,0,sizeof *e); e->kind=kind; e->line=line; e->col=col; e->symIdx=-1; return e; }
+
+/* ------------------------------------------------ dependent term indices
+ * Type indices are core terms, rather than strings.  A small, separate
+ * construction path is used here: surface composition in an index is a
+ * C_COMP node, while C_APP is genuine application.  This distinction is
+ * important for normalization (composition is associative; application is
+ * not).  Regular program desugaring continues to use its existing C_APP
+ * representation. */
+static Core *indexConst(const char *name,int line,int col){
+  Core *e=mkCore(C_CONST,line,col); e->symName=xstrdup(name); return e;
+}
+static Core *indexFromExpr(Expr *e,int line,int col){
+  if(!e) return NULL;
+  Core *r=NULL;
+  switch(e->kind){
+   case SA_NAME:
+     if(strcmp(e->name,"i0")==0) r=mkCore(C_I0,e->line,e->col);
+     else if(strcmp(e->name,"i1")==0) r=mkCore(C_I1,e->line,e->col);
+     else {
+       r=indexConst(e->name,e->line,e->col);
+       Symbol *s=symFind(e->name); if(s) r->symIdx=symIndex(s);
+     }
+     break;
+   case SA_ASM: r=mkCore(C_ASM,e->line,e->col); r->asmText=xstrdup(e->asmText?e->asmText:""); break;
+   case SA_BITSCONST: r=mkCore(C_BITSCONST,e->line,e->col); r->bitsN=e->bitsN; r->bitsW=e->bitsW; break;
+   case SA_TYPE: r=makeTypeValue(convertTypeAt(expandAliasesTop(e->typeAst,line,col),line,col),e->line,e->col); break;
+   case SA_COMP:
+     r=mkCore(e->pathApp?C_PATHAPP:C_COMP,e->line,e->col);
+     r->a=indexFromExpr(e->a,line,col); r->b=indexFromExpr(e->b,line,col); break;
+   case SA_PAIR: r=mkCore(C_PAIR,e->line,e->col); r->a=indexFromExpr(e->a,line,col); r->b=indexFromExpr(e->b,line,col); break;
+   case SA_CASE: r=mkCore(C_CASE,e->line,e->col); r->a=indexFromExpr(e->a,line,col); r->b=indexFromExpr(e->b,line,col); break;
+   case SA_MIXFIX: {
+     Symbol *s=symFind(e->name); r=indexConst(e->name,e->line,e->col); if(s) r->symIdx=symIndex(s);
+     for(int i=0;i<e->nargs;i++){ Core *app=mkCore(C_APP,e->line,e->col); app->a=r; app->b=indexFromExpr(e->args[i],line,col); r=app; }
+     break; }
+   default: DIE(e->line,e->col,"this surface form is not supported as a closed type index"); return NULL;
+  }
+  (void)line;(void)col; return r;
+}
+
+static Core *cloneCore(Core *e){
+  if(!e) return NULL;
+  Core *r=mkCore(e->kind,e->line,e->col); *r=*e;
+  r->a=cloneCore(e->a); r->b=cloneCore(e->b); r->c=cloneCore(e->c); r->body=cloneCore(e->body);
+  if(e->symName) r->symName=xstrdup(e->symName);
+  if(e->asmText) r->asmText=xstrdup(e->asmText);
+  return r;
+}
+static Core *coreSubst(Core *e,int bid,Core *replacement){
+  if(!e) return NULL;
+  if(e->kind==C_VAR&&e->binderId==bid) return cloneCore(replacement);
+  if(e->kind==C_LAM){
+    for(int i=0;i<e->nb;i++) if(e->binderIds[i]==bid) return cloneCore(e);
+  }
+  Core *r=mkCore(e->kind,e->line,e->col); *r=*e;
+  r->a=coreSubst(e->a,bid,replacement); r->b=coreSubst(e->b,bid,replacement);
+  r->c=coreSubst(e->c,bid,replacement); r->body=coreSubst(e->body,bid,replacement);
+  return r;
+}
+static Core *coreBinary(int kind,Core *a,Core *b,Core *src){
+  Core *r=mkCore(kind,src?src->line:1,src?src->col:1); r->a=a; r->b=b; return r;
+}
+static Core *indexSimpleLam(int bid,Core *body,Core *src){
+  Core *l=mkCore(C_LAM,src?src->line:1,src?src->col:1);
+  l->nb=1; l->binderIds=xmalloc(sizeof(int)); l->binderIds[0]=bid; l->body=body;
+  l->pat=xmalloc(sizeof(Pattern)); memset(l->pat,0,sizeof(Pattern)); l->pat->name="%ctx";
+  l->patSteps=xmalloc(sizeof(int*)); l->patSteps[0]=xmalloc(sizeof(int)); l->patSteps[0][0]=0;
+  l->patStepsLen=xmalloc(sizeof(int)); l->patStepsLen[0]=0;
+  return l;
+}
+static const char *coreConstName(Core *e){
+  if(!e||e->kind!=C_CONST) return NULL;
+  if(e->symName) return e->symName;
+  if(e->symIdx>=0&&e->symIdx<g_nSyms) return g_syms[e->symIdx].name;
+  return NULL;
+}
+static int coreConstIs(Core *e,const char *name){ const char *n=coreConstName(e); return n&&strcmp(n,name)==0; }
+static int isCccTransport(Core *e){
+  return e&&e->kind==C_CONST&&coreConstIs(e,"transport")&&e->symIdx>=0&&e->symIdx<g_nSyms&&
+         strcmp(g_syms[e->symIdx].theory,"CCC")==0;
+}
+static int coreHasPathType(Core *e){
+  if(!e) return 0;
+  if(e->kind==C_REFL||e->kind==C_PATHLAM||e->kind==C_PATHAPP) return 1;
+  if(e->type){ Ty *t=resolveTy(e->type); if(t&&t->kind==TY_PATH) return 1; }
+  if(e->kind==C_CONST&&e->symIdx>=0&&e->symIdx<g_nSyms){
+    Ty *t=resolveTy(g_syms[e->symIdx].scheme);
+    return t&&t->kind==TY_PATH;
+  }
+  return 0;
+}
+static Core *makeTypeValue(Ty *t,int line,int col){
+  Core *r=mkCore(C_TYPE,line,col);
+  r->typeValue=t; r->type=tyUniverse(); return r;
+}
+
+/* Normalization is deliberately only for closed, point-free index terms.
+   Constants and asm blocks stay opaque; in particular, a user definition
+   is not unfolded merely because its body happens to be `id`. */
+static Core *normCoreFuel(Core *e,int fuel){
+  if(!e) return NULL;
+  if(++fuel>10000) return e;
+  switch(e->kind){
+   case C_VAR: case C_ASM: case C_BITSCONST: case C_UNIT: case C_I0: case C_I1: case C_TYPE: return e;
+   case C_CONST:
+     if(e->symIdx>=0&&e->symIdx<g_nSyms&&g_syms[e->symIdx].coreBody){
+       Ty *st=resolveTy(g_syms[e->symIdx].scheme);
+       if(st&&st->kind==TY_UNIVERSE&&g_syms[e->symIdx].coreBody->kind==C_TYPE)
+         return normCoreFuel(g_syms[e->symIdx].coreBody,fuel+1);
+     }
+     return e;
+   case C_COMP: {
+     Core *f=normCoreFuel(e->a,fuel), *g=normCoreFuel(e->b,fuel);
+     if(coreConstIs(f,"id")) return g;
+     if(coreConstIs(g,"id")) return f;
+     if(coreConstIs(f,"unit")) return f; /* terminal object uniqueness */
+     if(f->kind==C_LAM||coreConstIs(f,"fst")||coreConstIs(f,"snd")||coreConstIs(f,"apply")||coreConstIs(f,"curry")){
+       return normCoreFuel(coreBinary(C_APP,f,g,e),fuel);
+     }
+     if(f->kind==C_COMP){
+       Core *right=coreBinary(C_COMP,f->b,g,e);
+       return normCoreFuel(coreBinary(C_COMP,f->a,right,e),fuel);
+     }
+     return coreBinary(C_COMP,f,g,e);
+   }
+   case C_APP: {
+     Core *f=normCoreFuel(e->a,fuel), *x=normCoreFuel(e->b,fuel);
+     if(f->kind==C_LAM&&f->nb==1&&f->pat&&!f->pat->isPair)
+       return normCoreFuel(coreSubst(f->body,f->binderIds[0],x),fuel);
+     if(f->kind==C_PATHLAM) return normCoreFuel(coreBinary(C_APP,f->body,x,e),fuel);
+     if(coreConstIs(f,"id")) return x;
+     if(coreConstIs(f,"unit")){ Core *u=mkCore(C_UNIT,e->line,e->col); return u; }
+     if(coreConstIs(f,"fst")&&x->kind==C_PAIR) return normCoreFuel(x->a,fuel);
+     if(coreConstIs(f,"snd")&&x->kind==C_PAIR) return normCoreFuel(x->b,fuel);
+     if(coreConstIs(f,"apply")&&x->kind==C_PAIR){
+       return normCoreFuel(coreBinary(C_APP,x->a,x->b,e),fuel);
+     }
+     if(coreConstIs(f,"curry")){
+       int bx=newBinder("%curry1"), by=newBinder("%curry2");
+       Core *vx=mkCore(C_VAR,e->line,e->col); vx->binderId=bx;
+       Core *vy=mkCore(C_VAR,e->line,e->col); vy->binderId=by;
+       Core *pair=coreBinary(C_PAIR,vx,vy,e);
+       Core *inner=coreBinary(C_APP,cloneCore(f),pair,e);
+       Core *lamY=indexSimpleLam(by,inner,e);
+       Core *lamX=indexSimpleLam(bx,lamY,e);
+       return normCoreFuel(lamX,fuel);
+     }
+     return coreBinary(C_APP,f,x,e);
+   }
+   case C_PATHAPP: {
+     Core *f=normCoreFuel(e->a,fuel), *x=normCoreFuel(e->b,fuel);
+     /* A named path definition is unfolded only when its body is a path
+        constructor; opaque paths remain opaque. */
+     if(f->kind==C_CONST&&f->symIdx>=0&&f->symIdx<g_nSyms&&g_syms[f->symIdx].coreBody){
+       Core *body=g_syms[f->symIdx].coreBody;
+       if(body->kind==C_REFL||body->kind==C_PATHLAM) f=normCoreFuel(body,fuel+1);
+     }
+     if(f->kind==C_REFL){
+       if(f->a) return normCoreFuel(f->a,fuel);
+       Ty *pt=f->type?resolveTy(f->type):NULL;
+       if(pt&&pt->kind==TY_PATH&&pt->typeA&&pt->typeB){
+         Ty *endpoint=(x&&x->kind==C_I1)?pt->typeB:pt->typeA;
+         return makeTypeValue(endpoint,e->line,e->col);
+       }
+     }
+     if(f->kind==C_PATHLAM) return normCoreFuel(coreBinary(C_APP,f->body,x,e),fuel);
+     if(!coreHasPathType(f)) return normCoreFuel(coreBinary(C_APP,f,x,e),fuel);
+     return coreBinary(C_PATHAPP,f,x,e);
+   }
+   case C_PAIR: return coreBinary(C_PAIR,normCoreFuel(e->a,fuel),normCoreFuel(e->b,fuel),e);
+   case C_CASE: {
+     Core *r=mkCore(C_CASE,e->line,e->col); *r=*e;
+     r->a=normCoreFuel(e->a,fuel); r->b=normCoreFuel(e->b,fuel); r->c=normCoreFuel(e->c,fuel); return r;
+   }
+   case C_LAM: {
+     Core *r=mkCore(C_LAM,e->line,e->col); *r=*e; r->body=normCoreFuel(e->body,fuel); return r;
+   }
+   case C_PATHLAM: {
+     Core *r=mkCore(C_PATHLAM,e->line,e->col); *r=*e; r->body=normCoreFuel(e->body,fuel); return r;
+   }
+   case C_REFL: {
+     Core *r=mkCore(C_REFL,e->line,e->col); *r=*e; r->a=normCoreFuel(e->a,fuel); return r;
+   }
+   default: return e;
+  }
+}
+static Core *normaliseCore(Core *e){ return normCoreFuel(e,0); }
+
+static int patternShapeEq(Pattern *a,Pattern *b){
+  if(!a||!b) return a==b;
+  if(a->isPair!=b->isPair) return 0;
+  if(!a->isPair) return 1;
+  return patternShapeEq(a->l,b->l)&&patternShapeEq(a->r,b->r);
+}
+static int coreEqMapped(Core *a,Core *b,PtrMap *ab,PtrMap *ba){
+  if(a==b) return 1;
+  if(!a||!b||a->kind!=b->kind) return 0;
+  switch(a->kind){
+   case C_VAR: {
+     void *keyA=(void*)(intptr_t)(a->binderId+1), *keyB=(void*)(intptr_t)(b->binderId+1);
+     void *d=mapGet(ab,keyA), *d2=mapGet(ba,keyB);
+     if(d||d2) return d==keyB&&d2==keyA;
+     if(a->binderId!=b->binderId) return 0;
+     mapPut(ab,keyA,keyB); mapPut(ba,keyB,keyA); return 1;
+   }
+   case C_CONST:
+     if(a->symIdx>=0&&b->symIdx>=0) return a->symIdx==b->symIdx;
+     { const char *an=coreConstName(a), *bn=coreConstName(b); return an&&bn&&strcmp(an,bn)==0; }
+   case C_ASM: return strcmp(a->asmText?a->asmText:"",b->asmText?b->asmText:"")==0;
+   case C_BITSCONST: return a->bitsN==b->bitsN&&a->bitsW==b->bitsW;
+   case C_UNIT: case C_I0: case C_I1: return 1;
+   case C_TYPE: return typesDefEq(a->typeValue,b->typeValue);
+   case C_APP: case C_COMP: case C_PAIR: case C_PATHAPP:
+     return coreEqMapped(a->a,b->a,ab,ba)&&coreEqMapped(a->b,b->b,ab,ba);
+   case C_CASE:
+     return coreEqMapped(a->a,b->a,ab,ba)&&coreEqMapped(a->b,b->b,ab,ba)&&coreEqMapped(a->c,b->c,ab,ba);
+   case C_REFL: return coreEqMapped(a->a,b->a,ab,ba);
+   case C_LAM:
+     if(a->nb!=b->nb||!patternShapeEq(a->pat,b->pat)) return 0;
+     for(int i=0;i<a->nb;i++){
+       void *ka=(void*)(intptr_t)(a->binderIds[i]+1), *kb=(void*)(intptr_t)(b->binderIds[i]+1);
+       mapPut(ab,ka,kb); mapPut(ba,kb,ka);
+     }
+     return coreEqMapped(a->body,b->body,ab,ba);
+   case C_PATHLAM: return coreEqMapped(a->body,b->body,ab,ba);
+   default: return 0;
+  }
+}
+static int coreTermsEqual(Core *a,Core *b){
+  if(a==b) return 1;
+  if(!a||!b) return 0;
+  Core *na=normaliseCore(a), *nb=normaliseCore(b);
+  PtrMap ab,ba; memset(&ab,0,sizeof ab); memset(&ba,0,sizeof ba);
+  return coreEqMapped(na,nb,&ab,&ba);
+}
+static void prettyCore(StrBuf *b,Core *e){
+  if(!e){ sb_adds(b,"?"); return; }
+  switch(e->kind){
+   case C_VAR: {
+     const char *n="?"; if(e->binderId>=0&&e->binderId<g_nBinders) n=g_binders[e->binderId].name;
+     sb_adds(b,n); return; }
+   case C_CONST: sb_adds(b,coreConstName(e)?coreConstName(e):"?"); return;
+   case C_ASM: sb_adds(b,"asm"); return;
+   case C_BITSCONST: sb_addf(b,"bits[%lld]",e->bitsN); return;
+   case C_UNIT: sb_adds(b,"unit"); return;
+   case C_I0: sb_adds(b,"i0"); return;
+   case C_I1: sb_adds(b,"i1"); return;
+   case C_APP: sb_adds(b,"("); prettyCore(b,e->a); sb_adds(b," "); prettyCore(b,e->b); sb_adds(b,")"); return;
+   case C_PATHAPP: sb_adds(b,"("); prettyCore(b,e->a); sb_adds(b," @ "); prettyCore(b,e->b); sb_adds(b,")"); return;
+   case C_COMP: sb_adds(b,"("); prettyCore(b,e->a); sb_adds(b," ∘ "); prettyCore(b,e->b); sb_adds(b,")"); return;
+   case C_PAIR: sb_adds(b,"<"); prettyCore(b,e->a); sb_adds(b,", "); prettyCore(b,e->b); sb_adds(b,">"); return;
+   case C_CASE: sb_adds(b,"case "); prettyCore(b,e->c); return;
+   case C_LAM: sb_adds(b,"\\x. "); prettyCore(b,e->body); return;
+   case C_PATHLAM: sb_adds(b,"<i> "); prettyCore(b,e->body); return;
+   case C_REFL: sb_adds(b,"refl"); if(e->a){ sb_adds(b," "); prettyCore(b,e->a); } return;
+   case C_TYPE: sb_adds(b,"type("); prettyTy(b,e->typeValue); sb_adds(b,")"); return;
+   default: sb_adds(b,"?"); return;
+  }
+}
+
+/* Resolve names in indices only after all theory/elaborate declarations have
+   been pooled.  This also gives forward references the same checking as
+   ordinary combinator references. */
+static void resolveIndexCoreMode(Core *e,int line,int col,int allowFree){
+  if(!e) return;
+  if(e->kind==C_CONST&&e->symIdx<0){
+    /* Interval endpoints are built-ins, not runtime definitions. */
+    if(e->symName&&(strcmp(e->symName,"i0")==0||strcmp(e->symName,"i1")==0)) return;
+    Symbol *s=e->symName?symFind(e->symName):NULL;
+    if(!s){
+      /* Path endpoints may be free variables of a dependent scheme.  El
+         indices, in contrast, must denote declared closed constants. */
+      if(allowFree) return;
+      DIE(line,col,"unknown combinator '%s' in a type index",e->symName?e->symName:"?");
+    }
+    e->symIdx=symIndex(s);
+  }
+  resolveIndexCoreMode(e->a,line,col,allowFree); resolveIndexCoreMode(e->b,line,col,allowFree);
+  resolveIndexCoreMode(e->c,line,col,allowFree); resolveIndexCoreMode(e->body,line,col,allowFree);
+}
+static void resolveIndexCore(Core *e,int line,int col){ resolveIndexCoreMode(e,line,col,0); }
+static void resolveTypeIndices(Ty *t,int line,int col){
+  if(!t) return;
+  t=resolveTy(t); if(!t) return;
+  switch(t->kind){
+   case TY_EL:
+     if(!t->term&&t->elName){ t->term=indexConst(t->elName,line,col); }
+     resolveIndexCore(t->term,line,col); return;
+   case TY_TERM: resolveIndexCore(t->term,line,col); return;
+   case TY_PATH:
+     resolveTypeIndices(t->a,line,col); resolveTypeIndices(t->typeA,line,col); resolveTypeIndices(t->typeB,line,col);
+     resolveIndexCore(t->term,line,col); resolveIndexCore(t->termB,line,col); return;
+   case TY_PROD: case TY_SUM: case TY_ARROW:
+     resolveTypeIndices(t->a,line,col); resolveTypeIndices(t->b,line,col); return;
+   case TY_PI:
+     resolveTypeIndices(t->binderTy,line,col); resolveTypeIndices(t->body,line,col); return;
+   default: return;
+  }
+}
+static void resolveAllTypeIndices(void){
+  for(int i=0;i<g_nSyms;i++) if(g_syms[i].scheme) resolveTypeIndices(g_syms[i].scheme,g_syms[i].line,g_syms[i].col);
+}
+
 
 /* ------------------------------------------------------- symbol building */
 static int archSelected(const char *a){ return strcmp(a,g_arch)==0; }
@@ -1367,6 +1924,7 @@ static void addImplDefs(void){
       if(strcmp(s->theory,L->name)!=0) die_at(g_filename,d->line,d->col,"impl '%s' for theory '%s' cannot implement '%s' declared in theory '%s'",d->name,L->name,s->name,s->theory);
       TypeAST *ex=expandAliasesTop(d->type,d->line,d->col);
       Ty *ty=convertTypeAt(ex,d->line,d->col);
+      resolveTypeIndices(ty,d->line,d->col);
       if(!schemesAlphaEqual(s->scheme,ty)) die_at(g_filename,d->line,d->col,"type of impl '%s' does not match its declaration",d->name);
       if(s->surfBody) die_at(g_filename,d->line,d->col,"multiple implementations/bodies for '%s'",d->name);
       s->surfBody=d->body;
@@ -1440,11 +1998,13 @@ static Expr *expandExpr(Expr *e){
   if(!e) return NULL;
   switch(e->kind){
    case SA_LIT: return expandLiteral(e);
-   case SA_NAME: case SA_ASM: case SA_BITSCONST: return e;
+   case SA_NAME: case SA_ASM: case SA_BITSCONST: case SA_TYPE: return e;
    case SA_APP: { /* juxtaposition = composition in the surface language */
-     Expr *r=mkExpr(SA_COMP,e->line,e->col); r->a=expandExpr(e->a); r->b=expandExpr(e->b); return r; }
+     Expr *r=mkExpr(SA_COMP,e->line,e->col); r->a=expandExpr(e->a); r->b=expandExpr(e->b); r->pathApp=e->pathApp; return r; }
    case SA_PAIR: case SA_CASE: case SA_COMP: {
-     Expr *r=mkExpr(e->kind,e->line,e->col); r->a=expandExpr(e->a); r->b=expandExpr(e->b); return r; }
+     Expr *r=mkExpr(e->kind,e->line,e->col); r->a=expandExpr(e->a); r->b=expandExpr(e->b); r->pathApp=e->pathApp; return r; }
+   case SA_PATHLAM: {
+     Expr *r=mkExpr(SA_PATHLAM,e->line,e->col); r->name=e->name; r->a=expandExpr(e->a); return r; }
    case SA_MIXFIX: {
      Expr *r=mkExpr(SA_MIXFIX,e->line,e->col); r->name=e->name; r->nargs=e->nargs;
      r->args=xmalloc(sizeof(Expr*)*(size_t)(e->nargs>0?e->nargs:1));
@@ -1464,9 +2024,24 @@ static Expr *expandExpr(Expr *e){
  * mismatch and weakened.  Constant values (non-arrow types) are weakened
  * through the terminal morphism.  Modes are recorded for desugaring. */
 enum { SM_MORPH=0, SM_VALUE=1, SM_CONST=2 };
+static int g_forceSurfValue=0; /* closed-value elaboration for function arguments */
+static int g_valuePairHint=0;  /* disambiguate components of a function-valued pair */
 static void unifyOrDie(Ty *a,Ty *b,Core *e,const char *what);
 static Ty *synthSurf(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx);
+static int isIntervalEndpoint(const char *name){ return name&&(strcmp(name,"i0")==0||strcmp(name,"i1")==0); }
+static int isReflName(Expr *e){ return e&&e->kind==SA_NAME&&e->name&&strcmp(e->name,"refl")==0; }
+static int isReflApp(Expr *e){ return e&&e->kind==SA_COMP&&!e->pathApp&&isReflName(e->a); }
+typedef struct { char *name; Ty *type; int binderId; } SurfBind;
+static SurfBind g_surfBinds[128]; static int g_nSurfBinds=0;
+static int surfaceBindIndex(Expr *e){
+  if(!e||e->kind!=SA_NAME||!e->name) return -1;
+  for(int i=g_nSurfBinds-1;i>=0;i--) if(strcmp(g_surfBinds[i].name,e->name)==0) return i;
+  return -1;
+}
+static Ty *surfaceBindType(Expr *e){ int i=surfaceBindIndex(e); return i>=0?g_surfBinds[i].type:NULL; }
 static Symbol *resolveSurfName(Expr *e,const char *elabCtx){
+  int bound=surfaceBindIndex(e);
+  if(bound>=0){ e->symIdx=-2; e->binderId=g_surfBinds[bound].binderId; return NULL; }
   Symbol *s=NULL;
   if(elabCtx){ char full[512]; snprintf(full,sizeof full,"%s.%s",elabCtx,e->name); s=symFind(full); }
   if(!s) s=symFind(e->name);
@@ -1481,12 +2056,19 @@ static int headCompat(Ty *a,Ty *b,int depth){
   if(a->kind!=b->kind) return 0;
   if(depth>6) return 1;
   if(a->kind==TY_PROD||a->kind==TY_SUM||a->kind==TY_ARROW) return headCompat(a->a,b->a,depth+1)&&headCompat(a->b,b->b,depth+1);
-  if(a->kind==TY_PATH) return headCompat(a->a,b->a,depth+1);
+  if(a->kind==TY_PATH){
+    if(!headCompat(a->a,b->a,depth+1)) return 0;
+    if(a->typeA&&b->typeA&&a->typeB&&b->typeB)
+      return headCompat(a->typeA,b->typeA,depth+1)&&headCompat(a->typeB,b->typeB,depth+1);
+    if(a->term&&b->term&&a->termB&&b->termB)
+      return coreTermsEqual(a->term,b->term)&&coreTermsEqual(a->termB,b->termB);
+  }
   return 1;
 }
 static Ty *nameDomHint(Expr *a,const char *elabCtx){
-  if(a->kind!=SA_NAME) return NULL;
+  if(a->kind!=SA_NAME||isIntervalEndpoint(a->name)||isReflName(a)) return NULL;
   Symbol *sym=resolveSurfName(a,elabCtx);
+  if(!sym) return NULL;
   Ty *T=instantiateScheme(sym->scheme,&sym->schemeVars);
   Ty *Tr=resolveTy(T);
   return Tr->kind==TY_ARROW?Tr->a:NULL;
@@ -1510,7 +2092,10 @@ static Ty *peekRes(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx);
 static int peekMode(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
   switch(e->kind){
    case SA_NAME: {
+     if(isIntervalEndpoint(e->name)) return SM_CONST;
+     if(isReflName(e)) return SM_VALUE;
      Symbol *sym=resolveSurfName(e,elabCtx);
+     if(!sym) return SM_CONST;
      Ty *T=instantiateScheme(sym->scheme,&sym->schemeVars);
      Ty *Tr=resolveTy(T);
      if(Tr->kind==TY_PI) return SM_VALUE;
@@ -1518,10 +2103,14 @@ static int peekMode(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
      int morphOk=headCompat(Tr->a,ctx,0)&&(!hint||headCompat(Tr->b,hint,0));
      return morphOk?SM_MORPH:SM_VALUE; }
    case SA_BITSCONST: return SM_CONST;
+   case SA_TYPE: return SM_VALUE;
    case SA_ASM: { Ty *hr=hint?resolveTy(hint):NULL; return (hr&&hr->kind==TY_ARROW)?SM_VALUE:SM_MORPH; }
    case SA_PAIR: return SM_MORPH;
    case SA_CASE: { Ty *cr=ctx?resolveTy(ctx):NULL; return (!cr||cr->kind==TY_SUM||cr->kind==TY_VAR)?SM_MORPH:SM_VALUE; }
+   case SA_PATHLAM: return SM_VALUE;
    case SA_COMP: {
+     if(isReflApp(e)) return SM_VALUE;
+     if(e->pathApp) return SM_VALUE;
      int bm=peekMode(e->b,ctx,NULL,elabCtx);
      if(bm!=SM_MORPH) return SM_VALUE;
      Ty *A=peekRes(e->b,ctx,NULL,elabCtx);
@@ -1533,7 +2122,10 @@ static int peekMode(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
 static Ty *peekRes(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
   switch(e->kind){
    case SA_NAME: {
+     if(isIntervalEndpoint(e->name)) return tyInterval();
+     if(isReflName(e)) return hint?hint:mkVarTy(newTyVar("P",0));
      Symbol *sym=resolveSurfName(e,elabCtx);
+     if(!sym) return surfaceBindType(e);
      Ty *T=instantiateScheme(sym->scheme,&sym->schemeVars);
      Ty *Tr=resolveTy(T);
      if(Tr->kind==TY_PI) return T;
@@ -1541,23 +2133,34 @@ static Ty *peekRes(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
      int morphOk=headCompat(Tr->a,ctx,0)&&(!hint||headCompat(Tr->b,hint,0));
      return morphOk?Tr->b:T; }
    case SA_BITSCONST: return mkBitsLit(e->bitsN);
+   case SA_TYPE: return tyUniverse();
    case SA_ASM: return hint?hint:mkBin(TY_ARROW,mkVarTy(newTyVar("A",0)),mkVarTy(newTyVar("B",0)));
    case SA_PAIR: {
      Ty *ha=NULL,*hb=NULL; Ty *hr=hint?resolveTy(hint):NULL;
      if(hr&&hr->kind==TY_PROD){ ha=hr->a; hb=hr->b; }
      return mkBin(TY_PROD,peekRes(e->a,ctx,ha,elabCtx),peekRes(e->b,ctx,hb,elabCtx)); }
    case SA_CASE: {
-     Ty *TA=mkVarTy(newTyVar("A",0)),*TB=mkVarTy(newTyVar("B",0));
+     Ty *TA=mkVarTy(newTyVar("A",0));
      Ty *hintC=NULL; Ty *hr=hint?resolveTy(hint):NULL;
      if(hr&&hr->kind==TY_ARROW) hintC=hr->b;
      return peekRes(e->a,TA,hintC,elabCtx); }
    case SA_MIXFIX: {
      Symbol *sym=resolveSurfName(e,elabCtx);
+     if(!sym) DIE(e->line,e->col,"unknown mixfix combinator '%s'",e->name);
      Ty *T=instantiateScheme(sym->scheme,&sym->schemeVars);
      Ty *c=T;
      for(int i=0;i<e->nargs;i++){ Ty *cr=resolveTy(c); if(cr&&cr->kind==TY_ARROW) c=cr->b; else break; }
      return c; }
+   case SA_PATHLAM: {
+     Ty *hr=hint?resolveTy(hint):NULL;
+     if(hr&&hr->kind==TY_PATH) return hr;
+     return mkBin(TY_PATH,mkVarTy(newTyVar("A",0)),NULL); }
    case SA_COMP: {
+     if(isReflApp(e)){
+       Ty *hr=hint?resolveTy(hint):NULL; if(hr&&hr->kind==TY_PATH) return hr;
+       return mkBin(TY_PATH,peekRes(e->b,ctx,NULL,elabCtx),NULL);
+     }
+     if(e->pathApp){ Ty *hr=hint?resolveTy(hint):NULL; (void)hr; return mkVarTy(newTyVar("A",0)); }
      Ty *A=peekRes(e->b,ctx,NULL,elabCtx);
      Ty *ta=peekRes(e->a,A,hint,elabCtx);
      if(peekMode(e->a,A,hint,elabCtx)==SM_VALUE){ Ty *tr=resolveTy(ta); if(tr->kind==TY_ARROW) return tr->b; }
@@ -1569,9 +2172,20 @@ static Ty *synthSurf(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
   e->ctxTy=ctx; Ty *res=NULL;
   switch(e->kind){
    case SA_NAME: {
+     if(isIntervalEndpoint(e->name)){ e->mode=SM_CONST; res=tyInterval(); break; }
+     if(isReflName(e)){
+       Ty *hr=hint?resolveTy(hint):NULL;
+       if(!isUniversePath(hr)||!hr->typeA||!hr->typeB)
+         DIE(e->line,e->col,"refl without an argument needs an expected Path U A A type");
+       if(!typesDefEq(hr->typeA,hr->typeB))
+         DIE(e->line,e->col,"refl requires equal type endpoints");
+       e->mode=SM_VALUE; res=hr; break;
+     }
      Symbol *sym=resolveSurfName(e,elabCtx);
+     if(!sym){ e->mode=SM_CONST; res=surfaceBindType(e); break; }
      Ty *T=instantiateScheme(sym->scheme,&sym->schemeVars);
      Ty *Tr=resolveTy(T);
+     if(g_forceSurfValue&&(Tr->kind==TY_ARROW||Tr->kind==TY_PI)){ e->mode=SM_VALUE; res=T; break; }
      if(Tr->kind!=TY_ARROW&&Tr->kind!=TY_PI){ e->mode=SM_CONST; res=T; break; }
      if(Tr->kind==TY_PI){ e->mode=SM_VALUE; res=T; break; }
      int useValue=0;
@@ -1579,6 +2193,7 @@ static Ty *synthSurf(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
      (void)hr;
      {
        int morphOk = headCompat(Tr->a,ctx,0) && (!hint || headCompat(Tr->b,hint,0));
+       if(g_valuePairHint) morphOk=morphOk&&morphNamePossible(Tr,ctx,hint);
        useValue = !morphOk; /* closed function value used as a term */
      }
      if(useValue){ e->mode=SM_VALUE; res=T; }
@@ -1588,6 +2203,10 @@ static Ty *synthSurf(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
        res=Tr->b;
      }
      break; }
+   case SA_TYPE: {
+     TypeAST *ta=expandAliasesTop(e->typeAst,e->line,e->col);
+     e->typeValue=convertTypeAt(ta,e->line,e->col); e->mode=SM_VALUE; res=tyUniverse(); break;
+   }
    case SA_BITSCONST: e->mode=SM_CONST; res=mkBitsLit(e->bitsN); break;
    case SA_ASM: {
      Ty *hr=hint?resolveTy(hint):NULL;
@@ -1597,9 +2216,25 @@ static Ty *synthSurf(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
    case SA_PAIR: {
      Ty *ha=NULL,*hb=NULL; Ty *hr=hint?resolveTy(hint):NULL;
      if(hr&&hr->kind==TY_PROD){ ha=hr->a; hb=hr->b; }
+     if(g_forceSurfValue){
+       Ty *ta=synthSurf(e->a,tyUnit(),ha,elabCtx);
+       Ty *tb=synthSurf(e->b,tyUnit(),hb,elabCtx);
+       e->mode=SM_VALUE; res=mkBin(TY_PROD,ta,tb); break;
+     }
+     int pairValueHint=0;
+     if(hr&&hr->kind==TY_PROD){
+       Ty *fa=resolveTy(ha), *fb=resolveTy(hb);
+       pairValueHint=(fa&&fa->kind==TY_ARROW)||(fb&&fb->kind==TY_ARROW);
+     }
+     int savedPairHint=g_valuePairHint;
+     if(pairValueHint) g_valuePairHint=1;
      Ty *ta=synthSurf(e->a,ctx,ha,elabCtx);
      Ty *tb=synthSurf(e->b,ctx,hb,elabCtx);
-     e->mode=SM_MORPH; res=mkBin(TY_PROD,ta,tb); break; }
+     g_valuePairHint=savedPairHint;
+     int valuePair=pairValueHint&&
+                   (e->a->mode==SM_VALUE||e->a->mode==SM_CONST)&&
+                   (e->b->mode==SM_VALUE||e->b->mode==SM_CONST);
+     e->mode=valuePair?SM_VALUE:SM_MORPH; res=mkBin(TY_PROD,ta,tb); break; }
    case SA_CASE: {
      Ty *TA=mkVarTy(newTyVar("A",0)), *TB=mkVarTy(newTyVar("B",0));
      Ty *hintC=NULL; Ty *hr=hint?resolveTy(hint):NULL;
@@ -1616,7 +2251,45 @@ static Ty *synthSurf(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
        res=Cf;
      } else { e->mode=SM_VALUE; res=mkBin(TY_ARROW,mkBin(TY_SUM,TA,TB),Cf); }
      break; }
+   case SA_PATHLAM: {
+     Ty *hr=hint?resolveTy(hint):NULL;
+     if(!hr||hr->kind!=TY_PATH) DIE(e->line,e->col,"path abstraction needs an expected Path A a b type");
+     if(g_nSurfBinds>=128) DIE(e->line,e->col,"too many nested path binders");
+     int bid=newBinder(e->name); g_binders[bid].type=tyInterval(); e->binderId=bid;
+     g_surfBinds[g_nSurfBinds].name=e->name; g_surfBinds[g_nSurfBinds].type=tyInterval();
+     g_surfBinds[g_nSurfBinds].binderId=bid; g_nSurfBinds++;
+     /* The body is a morphism in the interval context: t : I -> A. */
+     (void)synthSurf(e->a,tyInterval(),hr->a,elabCtx);
+     g_nSurfBinds--;
+     e->mode=SM_VALUE; res=hr; break;
+   }
    case SA_COMP: {
+     if(isReflApp(e)){
+       Ty *at; { int save=g_forceSurfValue; g_forceSurfValue=1; at=synthSurf(e->b,tyUnit(),NULL,elabCtx); g_forceSurfValue=save; }
+       Core *idx=indexFromExpr(e->b,e->line,e->col);
+       Ty *path=mkBin(TY_PATH,at,NULL); path->term=idx; path->termB=cloneCore(idx);
+       if(resolveTy(at)->kind==TY_ARROW||resolveTy(at)->kind==TY_PI){ path->a=at; }
+       e->mode=SM_VALUE; res=path; break;
+     }
+     if(e->pathApp){
+       Ty *pt=synthSurf(e->a,tyUnit(),NULL,elabCtx);
+       Ty *pr=resolveTy(pt);
+       (void)synthSurf(e->b,tyUnit(),tyInterval(),elabCtx);
+       if(pr&&pr->kind==TY_ARROW){
+         if(!unifyTy(pr->a,tyInterval())) DIE(e->line,e->col,"interval function @ expects domain I");
+         e->mode=SM_VALUE; res=pr->b; break;
+       }
+       if(!pr||pr->kind!=TY_PATH) DIE(e->line,e->col,"@ path application expects a Path value on the left");
+       e->mode=SM_VALUE; res=pr->a; break;
+     }
+     if(g_forceSurfValue){
+       Ty *ta=synthSurf(e->a,tyUnit(),NULL,elabCtx);
+       Ty *tr=resolveTy(ta);
+       if(!tr||tr->kind!=TY_ARROW) DIE(e->line,e->col,"closed value composition expects a function on the left");
+       Ty *A=synthSurf(e->b,tyUnit(),tr->a,elabCtx);
+       Ty *Ra=applyValueComp(e->a,ta,A);
+       e->mode=SM_VALUE; res=Ra; break;
+     }
      Ty *hr=hint?resolveTy(hint):NULL;
      Ty *A=NULL; int valueRead=0;
      if(hr&&hr->kind==TY_ARROW){
@@ -1659,6 +2332,7 @@ static Ty *synthSurf(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
      break; }
    case SA_MIXFIX: {
      Symbol *sym=resolveSurfName(e,elabCtx);
+     if(!sym) DIE(e->line,e->col,"unknown mixfix combinator '%s'",e->name);
      Ty *T=instantiateScheme(sym->scheme,&sym->schemeVars);
      Ty *cur=T;
      for(int i=0;i<e->nargs;i++){
@@ -1703,7 +2377,7 @@ static void surfaceCheckAll(void){
     else if(er->kind==TY_PI) checkSurf(s->surfBody,er->binderTy,er->body,elabCtx);
     else checkSurf(s->surfBody,tyUnit(),exp,elabCtx);
   }
-  if(g_mainExpr){ g_filename=g_filename; Ty *R=mkVarTy(newTyVar("R",0)); checkSurf(g_mainExpr,tyUnit(),R,NULL); }
+  if(g_mainExpr){ if(g_mainFile) g_filename=g_mainFile; Ty *R=mkVarTy(newTyVar("R",0)); checkSurf(g_mainExpr,tyUnit(),R,NULL); }
 }
 
 /* Desugaring pointfree surface terms to the core calculus.  Core lambdas
@@ -1721,19 +2395,27 @@ static Core *mkLamWith(int bid,Core *body,Expr *e){
 static Core *mkVarCore(int bid,Expr *e){ Core *v=mkCore(C_VAR,e->line,e->col); v->binderId=bid; return v; }
 static Core *desugarFun(Expr *e);
 static Core *desugarValue(Expr *e);
+static Core *desugarPathLam(Expr *e);
+static Core *desugarPathApp(Expr *e);
+static Core *desugarRefl(Expr *e);
 static int constLike(Expr *e){
   if(e->mode==SM_CONST) return 1;
   if(e->mode==SM_VALUE&&e->resTy){ Ty *t=resolveTy(e->resTy); return t->kind!=TY_ARROW&&t->kind!=TY_PI; }
   return 0;
 }
 static Core *desugarApp(Expr *e,Core *ctx){
+  if(isReflName(e)||isReflApp(e)) return desugarRefl(e);
   if(e->mode==SM_VALUE||e->mode==SM_CONST) return finCore(desugarValue(e),e);
   Core *r=NULL;
   switch(e->kind){
-   case SA_NAME: { Core *f=mkCore(C_CONST,e->line,e->col); f->symIdx=e->symIdx; Core *app=mkCore(C_APP,e->line,e->col); app->a=f; app->b=ctx; r=app; break; }
+   case SA_NAME: {
+     if(isIntervalEndpoint(e->name)){ r=mkCore(strcmp(e->name,"i0")==0?C_I0:C_I1,e->line,e->col); break; }
+     Core *f=mkCore(C_CONST,e->line,e->col); f->symIdx=e->symIdx; Core *app=mkCore(C_APP,e->line,e->col); app->a=f; app->b=ctx; r=app; break; }
    case SA_ASM: { Core *f=mkCore(C_ASM,e->line,e->col); f->asmText=xstrdup(e->asmText?e->asmText:""); Core *app=mkCore(C_APP,e->line,e->col); app->a=f; app->b=ctx; r=app; break; }
    case SA_BITSCONST: { Core *c=mkCore(C_BITSCONST,e->line,e->col); c->bitsN=e->bitsN; c->bitsW=e->bitsW; r=c; break; }
    case SA_COMP: {
+     if(isReflApp(e)){ r=desugarRefl(e); break; }
+     if(e->pathApp){ r=desugarPathApp(e); break; }
      if(constLike(e->a)){ r=desugarValue(e->a); break; }
      if(e->b->mode==SM_VALUE||e->b->mode==SM_CONST){
        Core *v=mkCore(C_APP,e->line,e->col); v->a=desugarFun(e->a); v->b=desugarValue(e->b);
@@ -1746,26 +2428,75 @@ static Core *desugarApp(Expr *e,Core *ctx){
      Core *r2=mkCore(C_CONST,e->line,e->col); r2->symIdx=e->symIdx;
      for(int i=0;i<e->nargs;i++){ Core *app=mkCore(C_APP,e->line,e->col); app->a=r2; app->b=desugarApp(e->args[i],ctx); r2=app; }
      r=r2; break; }
+   case SA_PATHLAM: r=desugarPathLam(e); break;
    default: DIE(e->line,e->col,"internal: bad surface node in desugarApp"); break;
   }
   return finCore(r,e);
 }
+static Core *desugarRefl(Expr *e){
+  Core *r=mkCore(C_REFL,e->line,e->col);
+  if(isReflName(e)){
+    /* Universe reflexivity is determined by the expected Path U A A. */
+    r->a=NULL; r->type=e->resTy;
+    return finCore(r,e);
+  }
+  if(e->b->mode==SM_VALUE||e->b->mode==SM_CONST) r->a=desugarValue(e->b);
+  else r->a=desugarFun(e->b);
+  r->type=e->resTy;
+  return finCore(r,e);
+}
+static Core *desugarPathLam(Expr *e){
+  int bid=e->binderId;
+  if(bid<0){ bid=newBinder(e->name); g_binders[bid].type=tyInterval(); e->binderId=bid; }
+  Core *arg=mkVarCore(bid,e);
+  Core *body=desugarApp(e->a,arg);
+  Core *fun=mkLamWith(bid,body,e);
+  Core *lam=mkCore(C_PATHLAM,e->line,e->col);
+  lam->body=fun; lam->type=e->resTy;
+  return finCore(lam,e);
+}
+static Core *desugarPathApp(Expr *e){
+  Core *r=mkCore(C_PATHAPP,e->line,e->col);
+  r->a=desugarValue(e->a); r->b=desugarValue(e->b); r->type=e->resTy;
+  return finCore(r,e);
+}
 static Core *desugarValue(Expr *e){
-  if(e->kind==SA_NAME){ Core *c=mkCore(C_CONST,e->line,e->col); c->symIdx=e->symIdx; return finCore(c,e); }
+  if(e->symIdx==-2){ Core *v=mkCore(C_VAR,e->line,e->col); v->binderId=e->binderId; return finCore(v,e); }
+  if(e->kind==SA_NAME&&isIntervalEndpoint(e->name)) return finCore(mkCore(strcmp(e->name,"i0")==0?C_I0:C_I1,e->line,e->col),e);
+  if(isReflName(e)||isReflApp(e)) return desugarRefl(e);
+  if(e->kind==SA_PATHLAM) return desugarPathLam(e);
+  if(e->kind==SA_COMP&&e->pathApp) return desugarPathApp(e);
+  if(e->kind==SA_PAIR){
+    Core *pr=mkCore(C_PAIR,e->line,e->col);
+    pr->a=desugarValue(e->a); pr->b=desugarValue(e->b);
+    return finCore(pr,e);
+  }
+  if(e->kind==SA_NAME){ Core *c=mkCore(C_CONST,e->line,e->col); c->symIdx=e->symIdx; c->symName=xstrdup(e->name); return finCore(c,e); }
   if(e->kind==SA_BITSCONST){ Core *c=mkCore(C_BITSCONST,e->line,e->col); c->bitsN=e->bitsN; c->bitsW=e->bitsW; return finCore(c,e); }
+  if(e->kind==SA_TYPE) return finCore(makeTypeValue(e->typeValue,e->line,e->col),e);
   return desugarFun(e);
 }
 static Core *desugarFun(Expr *e){
   Core *r=NULL;
+  if(e->symIdx==-2){
+    int bid=newBinder(e->name); g_binders[bid].type=tyInterval();
+    return finCore(mkLamWith(bid,mkVarCore(bid,e),e),e);
+  }
+  if(isReflName(e)||isReflApp(e)) return desugarRefl(e);
   if(e->mode==SM_CONST&&(e->kind==SA_NAME||e->kind==SA_BITSCONST)){
     int bid=newBinder("%ctx");
     return finCore(mkLamWith(bid,desugarValue(e),e),e);
   }
   switch(e->kind){
-   case SA_NAME: { Core *c=mkCore(C_CONST,e->line,e->col); c->symIdx=e->symIdx; r=c; break; }
+   case SA_NAME: {
+     if(isIntervalEndpoint(e->name)){ r=mkCore(strcmp(e->name,"i0")==0?C_I0:C_I1,e->line,e->col); break; }
+     Core *c=mkCore(C_CONST,e->line,e->col); c->symIdx=e->symIdx; c->symName=xstrdup(e->name); r=c; break; }
    case SA_BITSCONST: { Core *c=mkCore(C_BITSCONST,e->line,e->col); c->bitsN=e->bitsN; c->bitsW=e->bitsW; r=c; break; }
+   case SA_TYPE: { int bid=newBinder("%ctx"); r=mkLamWith(bid,desugarValue(e),e); break; }
    case SA_ASM: { Core *c=mkCore(C_ASM,e->line,e->col); c->asmText=xstrdup(e->asmText?e->asmText:""); r=c; break; }
    case SA_COMP: {
+     if(isReflApp(e)){ r=desugarRefl(e); break; }
+     if(e->pathApp){ r=desugarPathApp(e); break; }
      if(constLike(e->a)){ int bid=newBinder("%ctx"); r=mkLamWith(bid,desugarValue(e->a),e); break; }
      if(e->b->mode==SM_VALUE||e->b->mode==SM_CONST){
        Core *app=mkCore(C_APP,e->line,e->col); app->a=desugarFun(e->a); app->b=desugarValue(e->b); r=app;
@@ -1776,6 +2507,7 @@ static Core *desugarFun(Expr *e){
      for(int i=0;i<e->nargs;i++){ Core *app=mkCore(C_APP,e->line,e->col); app->a=r2; app->b=desugarApp(e->args[i],mkVarCore(bid,e)); r2=app; }
      r=mkLamWith(bid,r2,e); break; }
    case SA_CASE: { int bid=newBinder("%sum"); Core *cs=mkCore(C_CASE,e->line,e->col); cs->a=desugarFun(e->a); cs->b=desugarFun(e->b); cs->c=mkVarCore(bid,e); r=mkLamWith(bid,cs,e); break; }
+   case SA_PATHLAM: r=desugarPathLam(e); break;
    default: DIE(e->line,e->col,"internal: bad surface node in desugarFun"); break;
   }
   return finCore(r,e);
@@ -1796,7 +2528,8 @@ static void desugarAll(void){
     if(s->surfBody->litType&&s->coreBody&&!s->coreBody->litType) s->coreBody->litType=s->surfBody->litType;
   }
   if(g_mainExpr){
-    Symbol *ms=symNew("__main"); ms->line=g_mainLine; ms->col=g_mainCol; ms->file=g_filename;
+    if(g_mainFile) g_filename=g_mainFile;
+    Symbol *ms=symNew("__main"); ms->line=g_mainLine; ms->col=g_mainCol; ms->file=g_mainFile?g_mainFile:g_filename;
     ms->coreBody=desugarFun(g_mainExpr); ms->surfBody=g_mainExpr; ms->hasDecl=1; ms->theory=xstrdup("");
     ms->scheme=mkBin(TY_ARROW,tyUnit(),mkVarTy(newTyVar("R",0))); ms->schemeVars=schemeOf(ms->scheme);
   }
@@ -1824,7 +2557,7 @@ static int natOccursInTy(NatVar *v,Ty *t){
   switch(t->kind){
    case TY_BITS: { Aff a=affineOf(t->nat); return affHasVar(&a,v); }
    case TY_PROD: case TY_SUM: case TY_ARROW: return natOccursInTy(v,t->a)||natOccursInTy(v,t->b);
-   case TY_PATH: return natOccursInTy(v,t->a);
+   case TY_PATH: return natOccursInTy(v,t->a)||natOccursInTy(v,t->typeA)||natOccursInTy(v,t->typeB);
    case TY_PI: return natOccursInTy(v,t->body);
    default: {
      /* inlet tag: not nat */
@@ -1836,7 +2569,7 @@ static int tagOccursInTy(TagVar *v,Ty *t){
   switch(t->kind){
    case TY_INLET: case TY_OUTLET: { TagExpr *e=resolveTag(t->tag); return e&&e->kind==TK_TAGVAR&&e->var==v; }
    case TY_PROD: case TY_SUM: case TY_ARROW: return tagOccursInTy(v,t->a)||tagOccursInTy(v,t->b);
-   case TY_PATH: return tagOccursInTy(v,t->a);
+   case TY_PATH: return tagOccursInTy(v,t->a)||tagOccursInTy(v,t->typeA)||tagOccursInTy(v,t->typeB);
    case TY_PI: return tagOccursInTy(v,t->body);
    default: return 0;
   }
@@ -1906,6 +2639,45 @@ static void checkLam(Core *e,Ty *expected){
   }
   char *sa=tyToString(expected); DIE(e->line,e->col,"lambda does not have expected type %s",sa);
 }
+static Core *pathBoundaryApp(Core *body,int endpoint,Core *src){
+  Core *app=mkCore(C_APP,src->line,src->col);
+  app->a=body; app->b=mkCore(endpoint?C_I1:C_I0,src->line,src->col); return app;
+}
+static void checkPathLam(Core *e,Ty *expected){
+  Ty *exp=resolveTy(expected);
+  if(!exp||exp->kind!=TY_PATH) DIE(e->line,e->col,"path abstraction does not have a Path type");
+  Ty *fun=mkBin(TY_ARROW,tyInterval(),exp->a);
+  checkCore(e->body,fun);
+  Core *left=pathBoundaryApp(e->body,0,e), *right=pathBoundaryApp(e->body,1,e);
+  if(isUniversePath(exp)){
+    Core *nl=normaliseCore(left), *nr=normaliseCore(right);
+    if(!nl||nl->kind!=C_TYPE||!nr||nr->kind!=C_TYPE)
+      DIE(e->line,e->col,"universe path body must compute to type values at both endpoints");
+    if(exp->typeA||exp->typeB){
+      if(!exp->typeA||!exp->typeB) DIE(e->line,e->col,"incomplete universe path endpoints");
+      unifyOrDie(nl->typeValue,exp->typeA,nl,"universe path left endpoint");
+      unifyOrDie(nr->typeValue,exp->typeB,nr,"universe path right endpoint");
+    } else {
+      exp->typeA=nl->typeValue; exp->typeB=nr->typeValue;
+    }
+    e->type=expected; return;
+  }
+  if(exp->term&&exp->termB){
+    Core *nl=normaliseCore(left), *nr=normaliseCore(right);
+    if(!coreTermsEqual(nl,exp->term)||!coreTermsEqual(nr,exp->termB)){
+      StrBuf lb,rb,el,er; sb_init(&lb); sb_init(&rb); sb_init(&el); sb_init(&er);
+      prettyCore(&lb,nl); prettyCore(&rb,nr); prettyCore(&el,exp->term); prettyCore(&er,exp->termB);
+      DIE(e->line,e->col,"path boundary mismatch: got %s and %s, expected %s and %s",lb.s,rb.s,el.s,er.s);
+    }
+  } else if(exp->term||exp->termB) {
+    DIE(e->line,e->col,"incomplete path endpoints");
+  } else {
+    /* The old Path A spelling is an open path type.  Once a path abstraction
+       is checked, record its computed endpoints for subsequent unification. */
+    exp->term=normaliseCore(left); exp->termB=normaliseCore(right);
+  }
+  e->type=expected;
+}
 static Ty *synthCore(Core *e){
   Ty *r=NULL;
   switch(e->kind){
@@ -1920,11 +2692,53 @@ static Ty *synthCore(Core *e){
    case C_ASM: r=mkBin(TY_ARROW,mkVarTy(newTyVar("A",0)),mkVarTy(newTyVar("B",0))); break;
    case C_BITSCONST: r=mkBitsLit(e->bitsN); break;
    case C_UNIT: r=tyUnit(); break;
+   case C_I0: case C_I1: r=tyInterval(); break;
+   case C_TYPE: r=tyUniverse(); break;
    case C_LAM: r=synthLam(e); break;
+   case C_PATHLAM: {
+     if(e->type){ checkPathLam(e,e->type); r=e->type; }
+     else {
+       Ty *bt=synthCore(e->body), *br=resolveTy(bt);
+       if(!br||br->kind!=TY_ARROW) DIE(e->line,e->col,"path body must have type I -> A");
+       unifyOrDie(br->a,tyInterval(),e->body,"path domain");
+       Ty *path=mkBin(TY_PATH,br->b,NULL); checkPathLam(e,path); r=path;
+     }
+     break; }
+   case C_PATHAPP: {
+     Ty *ft=synthCore(e->a), *at=synthCore(e->b), *fr=resolveTy(ft);
+     unifyOrDie(at,tyInterval(),e->b,"interval application");
+     if(fr&&fr->kind==TY_ARROW){ r=fr->b; break; }
+     if(!fr||fr->kind!=TY_PATH) DIE(e->line,e->col,"@ expects a path or an interval function on the left");
+     r=fr->a; break; }
+   case C_REFL: {
+     Ty *at=e->a?synthCore(e->a):NULL;
+     if(e->type){
+       Ty *pr=resolveTy(e->type);
+       if(!pr||pr->kind!=TY_PATH) DIE(e->line,e->col,"refl does not have a Path type");
+       if(isUniversePath(pr)){
+         if(e->a) DIE(e->line,e->col,"universe refl takes no term argument");
+         if(!pr->typeA||!pr->typeB) DIE(e->line,e->col,"universe refl needs two type endpoints");
+         if(!typesDefEq(pr->typeA,pr->typeB)) DIE(e->line,e->col,"refl requires equal type endpoints");
+       } else {
+         if(!at) DIE(e->line,e->col,"term refl needs an argument");
+         unifyOrDie(at,pr->a,e->a,"refl argument");
+         if(pr->term&&pr->termB){
+           Core *arg=normaliseCore(e->a);
+           if(!coreTermsEqual(arg,pr->term)||!coreTermsEqual(arg,pr->termB))
+             DIE(e->line,e->col,"refl endpoints must both be its argument");
+         }
+       }
+       r=e->type;
+     } else {
+       if(!at) DIE(e->line,e->col,"refl needs an argument or an expected universe path type");
+       Ty *path=mkBin(TY_PATH,at,NULL); path->term=cloneCore(e->a); path->termB=cloneCore(e->a); r=path;
+     }
+     break; }
    case C_APP: {
      Ty *ft=synthCore(e->a);
      Ty *at=synthCore(e->b);
      Ty *fr=resolveTy(ft);
+     if(fr->kind==TY_PATH){ unifyOrDie(at,tyInterval(),e->b,"path application"); r=fr->a; break; }
      if(fr->kind==TY_PI){
        if(fr->piNat&&e->b->kind==C_VAR&&g_binders[e->b->binderId].isNat){
          CloneCtx c; memset(&c,0,sizeof c); c.piRigid=1;
@@ -1969,6 +2783,25 @@ static Ty *synthCore(Core *e){
 }
 static void checkCore(Core *e,Ty *expected){
   if(e->kind==C_LAM){ checkLam(e,expected); return; }
+  if(e->kind==C_PATHLAM){ checkPathLam(e,expected); return; }
+  if(e->kind==C_REFL){
+    Ty *pr=resolveTy(expected);
+    if(!pr||pr->kind!=TY_PATH) DIE(e->line,e->col,"refl does not have a Path type");
+    if(isUniversePath(pr)){
+      if(e->a) DIE(e->line,e->col,"universe refl takes no term argument");
+      if(!pr->typeA||!pr->typeB) DIE(e->line,e->col,"universe refl needs two type endpoints");
+      if(!typesDefEq(pr->typeA,pr->typeB)) DIE(e->line,e->col,"refl requires equal type endpoints");
+    } else {
+      if(!e->a) DIE(e->line,e->col,"term refl needs an argument");
+      Ty *at=synthCore(e->a); unifyOrDie(at,pr->a,e->a,"refl argument");
+      if(pr->term&&pr->termB){
+        Core *arg=normaliseCore(e->a);
+        if(!coreTermsEqual(arg,pr->term)||!coreTermsEqual(arg,pr->termB))
+          DIE(e->line,e->col,"refl endpoints must both be its argument");
+      }
+    }
+    e->type=expected; return;
+  }
   Ty *t=synthCore(e);
   unifyOrDie(t,expected,e,"definition");
 }
@@ -1985,10 +2818,11 @@ static void typecheckAll(void){
     if(getenv("YUTA_DEBUG")) fprintf(stderr,"[ok] %s\n",s->name);
   }
   Symbol *ms=symFind("__main");
-  if(!ms||!ms->coreBody) die_at(g_filename,g_mainLine,g_mainCol,"missing 'main is ...' layer");
+  if(!ms||!ms->coreBody) die_at(g_mainFile?g_mainFile:g_filename,g_mainLine,g_mainCol,"missing 'main is ...' layer");
   Ty *R=mkVarTy(newTyVar("R",0));
   Ty *exp=mkBin(TY_ARROW,tyUnit(),R);
   /* main scheme vars were created in desugarAll with a var named R; recheck against 1->R here */
+  if(g_mainFile) g_filename=g_mainFile;
   checkCore(ms->coreBody,exp);
 }
 
@@ -2004,6 +2838,7 @@ static int *g_dfsStack=NULL; static int g_dfsSp=0;
 static void dfsCycle(int idx){
   g_dfsState[idx]=1; g_dfsStack[g_dfsSp++]=idx;
   Symbol *s=&g_syms[idx];
+  if(s->file) g_filename=s->file;
   if(s->coreBody){
     int *refs=NULL; int n=0,cap=0; collectConstRefs(s->coreBody,&refs,&n,&cap);
     for(int i=0;i<n;i++){
@@ -2030,7 +2865,9 @@ static int usageOf(Core *e,int bid){
   switch(e->kind){
    case C_VAR: return e->binderId==bid?1:0;
    case C_LAM: return binderInLam(e,bid)?0:usageOf(e->body,bid);
-   case C_APP: case C_PAIR: return usageOf(e->a,bid)+usageOf(e->b,bid);
+   case C_APP: case C_PAIR: case C_PATHAPP: case C_COMP: return usageOf(e->a,bid)+usageOf(e->b,bid);
+   case C_PATHLAM: return usageOf(e->body,bid);
+   case C_REFL: return e->a?usageOf(e->a,bid):0;
    case C_CASE: { int u=usageOf(e->c,bid); int x=usageOf(e->a,bid), y=usageOf(e->b,bid); return u+(x>y?x:y); }
    default: return 0;
   }
@@ -2040,7 +2877,9 @@ static int symUseOf(Core *e,int sym){
   switch(e->kind){
    case C_CONST: return e->symIdx==sym?1:0;
    case C_LAM: return symUseOf(e->body,sym);
-   case C_APP: case C_PAIR: return symUseOf(e->a,sym)+symUseOf(e->b,sym);
+   case C_APP: case C_PAIR: case C_PATHAPP: case C_COMP: return symUseOf(e->a,sym)+symUseOf(e->b,sym);
+   case C_PATHLAM: return symUseOf(e->body,sym);
+   case C_REFL: return e->a?symUseOf(e->a,sym):0;
    case C_CASE: { int u=symUseOf(e->c,sym); int x=symUseOf(e->a,sym), y=symUseOf(e->b,sym); return u+(x>y?x:y); }
    default: return 0;
   }
@@ -2066,10 +2905,11 @@ static void checkAffineCore(Core *e){
   checkAffineCore(e->a); checkAffineCore(e->b); checkAffineCore(e->c); checkAffineCore(e->body);
 }
 static void checkAffine(void){
-  for(int i=0;i<g_nSyms;i++){ Symbol *s=&g_syms[i]; if(s->coreBody) checkAffineCore(s->coreBody); }
+  for(int i=0;i<g_nSyms;i++){ Symbol *s=&g_syms[i]; if(s->file) g_filename=s->file; if(s->coreBody) checkAffineCore(s->coreBody); }
   /* affine-valued global constants may be referenced at most once overall */
   for(int i=0;i<g_nSyms;i++){
     Symbol *s=&g_syms[i];
+    if(s->file) g_filename=s->file;
     Ty *t=resolveTy(s->scheme);
     if(!t) continue;
     if(t->kind==TY_ARROW||t->kind==TY_PI) continue;
@@ -2124,14 +2964,10 @@ static const char *cellLabel(int idx){
   return g_cellLabels[idx];
 }
 static void emit(const char *fmt,...){ char tmp[4096]; va_list ap; va_start(ap,fmt); vsnprintf(tmp,sizeof tmp,fmt,ap); va_end(ap); sb_adds(g_cur,tmp); }
-static long long evalNatConst(NatExpr *e,Core *node){
-  Aff a=affineOf(e);
-  if(a.n!=0) DIE(node?node->line:1,node?node->col:1,"bits size is not statically known here (it depends on a type variable); specialize the definition with a concrete size");
-  return a.konst;
-}
 static unsigned long long maskFor(long long n){ if(n<=0) return 0; if(n>=64) return ~0ULL; return (1ULL<<n)-1ULL; }
 static void ensureAsm(Core *e){
-  if(e->asmEmitted) return; e->asmEmitted=1;
+  if(e->asmEmitted) return;
+  e->asmEmitted=1;
   int id=g_labelCounter++;
   snprintf(e->asmCodeLabel,sizeof e->asmCodeLabel,"Lyuta_asm_%d",id);
   snprintf(e->asmDataLabel,sizeof e->asmDataLabel,"Lyuta_asmcl_%d",id);
@@ -2169,7 +3005,8 @@ static void collectFreeRec(Core *e,int *bound,int nBound,int **capList,int *nCap
   collectFreeRec(e->body,bound,nBound,capList,nCap,capCap);
 }
 static void computeCaptures(Core *e){
-  if(e->capturesDone) return; e->capturesDone=1;
+  if(e->capturesDone) return;
+  e->capturesDone=1;
   int *bound=xmalloc(sizeof(int)*4096); int nb=0;
   for(int i=0;i<e->nb&&nb<4096;i++) bound[nb++]=e->binderIds[i];
   int *caps=NULL; int n=0,cap=0;
@@ -2247,11 +3084,95 @@ static void compileCore(Core *e,SlotEnt *slots,int nslots){
   compileCoreRaw(e,slots,nslots);
   if(e->kind!=C_BITSCONST) emitMaskBits(e);
 }
+static Core *pathConstructor(Core *p,int depth){
+  if(!p||depth>64) return NULL;
+  if(p->kind==C_APP||p->kind==C_COMP||p->kind==C_PATHAPP){
+    Core *n=normaliseCore(p);
+    if(n&&n!=p){
+      if(n->kind!=p->kind) return pathConstructor(n,depth+1);
+      p=n;
+    }
+  }
+  if(p->kind==C_REFL||p->kind==C_PATHLAM) return p;
+  if(p->kind==C_CONST&&p->symIdx>=0&&p->symIdx<g_nSyms){
+    Core *body=g_syms[p->symIdx].coreBody;
+    if(body) return pathConstructor(body,depth+1);
+  }
+  return NULL;
+}
+static int coreOccursBinder(Core *e,int bid){
+  if(!e) return 0;
+  if(e->kind==C_VAR) return e->binderId==bid;
+  if(e->kind==C_LAM){
+    for(int i=0;i<e->nb;i++) if(e->binderIds[i]==bid) return 0;
+  }
+  return coreOccursBinder(e->a,bid)||coreOccursBinder(e->b,bid)||coreOccursBinder(e->c,bid)||coreOccursBinder(e->body,bid);
+}
+static int pathIsRefl(Core *p){
+  Core *c=pathConstructor(p,0); if(!c) return 0;
+  Ty *pt=c->type?resolveTy(c->type):NULL;
+  if(!pt&&p->kind==C_CONST&&p->symIdx>=0&&p->symIdx<g_nSyms) pt=resolveTy(g_syms[p->symIdx].scheme);
+  if(!isUniversePath(pt)||!pt->typeA||!pt->typeB) return 0;
+  if(c->kind==C_REFL) return typesDefEq(pt->typeA,pt->typeB);
+  if(c->kind!=C_PATHLAM) return 0;
+  Core *fun=c->body;
+  if(!fun||fun->kind!=C_LAM||fun->nb!=1) return 0;
+  int bid=fun->binderIds[0];
+  if(coreOccursBinder(fun->body,bid)) return 0;
+  Core *v=normaliseCore(fun->body);
+  if(!v||v->kind!=C_TYPE) return 0;
+  return typesDefEq(v->typeValue,pt->typeA)&&typesDefEq(v->typeValue,pt->typeB);
+}
+static Core *reducePathApplication(Core *e){
+  Core *p=pathConstructor(e->a,0);
+  if(p&&p->kind==C_REFL){
+    if(p->a) return p->a;
+    Ty *pt=p->type?resolveTy(p->type):NULL;
+    if(pt&&pt->kind==TY_PATH&&pt->typeA&&pt->typeB){
+      Core *i=normaliseCore(e->b);
+      return makeTypeValue(i&&i->kind==C_I1?pt->typeB:pt->typeA,e->line,e->col);
+    }
+  }
+  if(p&&p->kind==C_PATHLAM) return normaliseCore(coreBinary(C_APP,p->body,e->b,e));
+  if(!coreHasPathType(e->a)) return coreBinary(C_APP,e->a,e->b,e);
+  return NULL;
+}
+static void reduceCubicalCore(Core **slot){
+  Core *e=*slot; if(!e) return;
+  if(e->kind==C_APP&&isCccTransport(e->a)&&pathIsRefl(e->b)){
+    Symbol *id=symFind("id");
+    if(id){
+      Core *r=mkCore(C_CONST,e->line,e->col); r->symIdx=symIndex(id); r->symName=xstrdup(id->name); r->type=e->type;
+      *slot=r; return;
+    }
+  }
+  if(e->kind==C_PATHAPP){
+    Core *reduced=reducePathApplication(e);
+    if(reduced){ *slot=reduced; reduceCubicalCore(slot); return; }
+  }
+  reduceCubicalCore(&e->a); reduceCubicalCore(&e->b); reduceCubicalCore(&e->c); reduceCubicalCore(&e->body);
+}
+static void reduceCubical(void){
+  for(int i=0;i<g_nSyms;i++) if(g_syms[i].coreBody){
+    if(g_syms[i].file) g_filename=g_syms[i].file;
+    reduceCubicalCore(&g_syms[i].coreBody);
+  }
+}
 static void compileCoreRaw(Core *e,SlotEnt *slots,int nslots){
   switch(e->kind){
    case C_VAR: emit(" call __yuta_loadslot\n.dw %d\n",slotOffset(slots,nslots,e->binderId,e)); return;
    case C_BITSCONST: emitBitsConstEval(e->bitsN,e->bitsW,e); return;
    case C_UNIT: emit(" call __yuta_imm\n.dw __yuta_unit\n"); return;
+   case C_I0: emit(" call __yuta_imm\n.dw 0\n"); return;
+   case C_I1: emit(" call __yuta_imm\n.dw 1\n"); return;
+   case C_PATHAPP: {
+     Core *reduced=reducePathApplication(e);
+     if(reduced){ compileCore(reduced,slots,nslots); return; }
+     DIE(e->line,e->col,"cannot eliminate an opaque path at runtime; use a computable path constructor");
+     return; }
+   case C_PATHLAM: case C_COMP: case C_REFL: case C_TYPE:
+     DIE(e->line,e->col,"cannot emit an opaque cubical value at runtime; reduce or erase it before code generation");
+     return;
    case C_ASM: ensureAsm(e); emit(" call __yuta_imm\n.dw %s\n",e->asmDataLabel); return;
    case C_LAM: compileLamCreation(e,slots,nslots); return;
    case C_CONST:
@@ -2259,6 +3180,8 @@ static void compileCoreRaw(Core *e,SlotEnt *slots,int nslots){
      emit(" call __yuta_wordidx\n.dw 0\n"); /* acc = [cell] */
      return;
    case C_APP:
+     if(isCccTransport(e->a))
+       DIE(e->line,e->col,"transport along a non-reflexive path is not computable; use refl or a structural path");
      compileCore(e->a,slots,nslots);
      emit(" call __yuta_push\n");
      compileCore(e->b,slots,nslots);
@@ -2281,7 +3204,8 @@ static void compileCoreRaw(Core *e,SlotEnt *slots,int nslots){
 /* topological order of reachable defs (dependencies first) */
 static int *g_topo=NULL; static int g_topoN=0,g_topoCap=0; static int *g_topoSeen=NULL;
 static void topoVisit(int idx){
-  if(idx<0||idx>=g_nSyms||g_topoSeen[idx]) return; g_topoSeen[idx]=1;
+  if(idx<0||idx>=g_nSyms||g_topoSeen[idx]) return;
+  g_topoSeen[idx]=1;
   Symbol *s=&g_syms[idx]; if(!s->coreBody) return;
   int *refs=NULL; int n=0,cap=0; collectConstRefs(s->coreBody,&refs,&n,&cap);
   for(int i=0;i<n;i++) topoVisit(refs[i]);
@@ -2304,6 +3228,7 @@ static char *generateAsm(void){
   emit("_start:\n");
   for(int i=0;i<g_topoN;i++){
     int idx=g_topo[i]; Symbol *s=&g_syms[idx];
+    if(s->file) g_filename=s->file;
     compileCore(s->coreBody,NULL,0);
     emit(" call __yuta_storecell\n.dw %s\n",cellLabel(idx));
   }
@@ -2328,7 +3253,10 @@ static char *generateAsm(void){
     while(sn>0){
       Core *e=stack[--sn];
       if(e->kind==C_ASM&&e->asmEmitted) sb_addf(&out,"%s: .dw %s\n.dw 0\n",e->asmDataLabel,e->asmCodeLabel);
-      if(e->a) PUSH(stack,sn,sc,e->a); if(e->b) PUSH(stack,sn,sc,e->b); if(e->c) PUSH(stack,sn,sc,e->c); if(e->body) PUSH(stack,sn,sc,e->body);
+      if(e->a) PUSH(stack,sn,sc,e->a);
+      if(e->b) PUSH(stack,sn,sc,e->b);
+      if(e->c) PUSH(stack,sn,sc,e->c);
+      if(e->body) PUSH(stack,sn,sc,e->body);
     }
   }
   sb_adds(&out,".section text\n");
@@ -2379,10 +3307,11 @@ int main(int argc,char **argv){
   addTheoryDefs();
   selectElabs();
   addImplDefs();
+  resolveAllTypeIndices();
 
   for(int i=0;i<g_nSyms;i++){ Symbol *s=&g_syms[i]; if(s->surfBody) s->surfBody=expandExpr(s->surfBody); }
-  if(g_mainExpr) g_mainExpr=expandExpr(g_mainExpr);
-  if(!g_mainExpr) die_at(g_filename,g_mainLine,g_mainCol,"missing 'main is ...' layer");
+  if(g_mainExpr){ if(g_mainFile) g_filename=g_mainFile; g_mainExpr=expandExpr(g_mainExpr); }
+  if(!g_mainExpr) die_at(g_mainFile?g_mainFile:g_filename,g_mainLine,g_mainCol,"missing 'main is ...' layer");
 
   if(getenv("YUTA_DEBUG")) fprintf(stderr,"[surface-check]\n");
   surfaceCheckAll();
@@ -2394,6 +3323,7 @@ int main(int argc,char **argv){
   checkAcyclic();
   if(getenv("YUTA_DEBUG")) fprintf(stderr,"[affine]\n");
   checkAffine();
+  reduceCubical();
   checkReachable();
 
   if(getenv("YUTA_DEBUG")) fprintf(stderr,"[codegen]\n");

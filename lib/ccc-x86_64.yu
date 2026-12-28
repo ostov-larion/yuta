@@ -139,7 +139,7 @@ impl CCC for x86_64 is
     pop rbx
     jmp rcx
   |;
-  transport : Path A -> A = asm| ret |;
+  transport : Path U A B -> A -> B = asm| ret |;
   cases : (((A * B) -> C) * ((A * D) -> C)) * (A * (B + D)) -> C = asm|
     mov rcx, [rax]
     mov rdx, [rax+8]

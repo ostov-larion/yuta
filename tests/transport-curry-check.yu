@@ -1,0 +1,7 @@
+-- Reflexive transport at a function type composed through curry/apply.
+-- ASCII '1' + '2' = 'c' (0x31 + 0x32 = 0x63).
+theory TransportCurryCheck is
+  p : Path U (bits[8] * bits[8] -> bits[8]) (bits[8] * bits[8] -> bits[8]) = refl;
+  g : (bits[8] * bits[8] -> bits[8]) -> (bits[8] * bits[8] -> bits[8]) = transport ∘ p;
+  f : bits[8] -> bits[8] -> bits[8] = curry ∘ apply ∘ <g, badd>;
+main is put ∘ <stdout ∘ tt, apply ∘ <apply ∘ <f, utf-8|1|>, utf-8|2|>>

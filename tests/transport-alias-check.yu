@@ -1,0 +1,6 @@
+-- A path alias that normalises through id is still a computable reflexive
+-- universe path; transport must not mistake it for an opaque path.
+theory TransportAliasCheck is
+  p : Path U bits[8] bits[8] = refl;
+  q : Path U bits[8] bits[8] = id ∘ p;
+main is put ∘ <stdout ∘ tt, apply ∘ <transport ∘ q, utf-8|1|>>

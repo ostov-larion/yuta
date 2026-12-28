@@ -14,7 +14,7 @@ theory CCC is
   unit : A -> 1;
   void : 0 -> A;
   fix : ((A -> B) -> (A -> B)) -> A -> B;
-  transport : Path A -> A;
+  transport : Path U A B -> A -> B;
   cases : (((A * B) -> C) * ((A * D) -> C)) * (A * (B + D)) -> C;
   tt : 1 = unit ∘ id;
   swap : A * B -> B * A = <snd, fst>;

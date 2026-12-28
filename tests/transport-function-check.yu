@@ -1,0 +1,8 @@
+-- Stage C: reflexive universe transport also works at function type.
+-- The pair is a closed function-valued argument to apply, not a context
+-- morphism; this keeps point-free angle-bracket syntax covered.
+theory TransportFunctionCheck is
+  p : Path U (bits[8] -> bits[8]) (bits[8] -> bits[8]) = refl;
+  g : (bits[8] -> bits[8]) -> (bits[8] -> bits[8]) = transport ∘ p;
+  f : bits[8] -> bits[8] = apply ∘ <g, id>;
+main is put ∘ <stdout ∘ tt, apply ∘ <f, utf-8|1|>>

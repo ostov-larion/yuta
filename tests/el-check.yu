@@ -1,7 +1,9 @@
--- tests/el-check.yu -- stage A (types indexed by named constants):
--- El N and El N unify; the program prints 'Y'.
+-- tests/el-check.yu -- stage A (types indexed by closed core terms):
+-- El N and El (N ∘ id) have the same normal form; the program prints 'Y'.
 theory ElCheck is
-  keep : El N -> El N = id;
+  N : bits[64] = zero64;
+  M : bits[64] = one64;
+  keep : El N -> El (N ∘ id) = id;
   s0 : 1 -> outlet[stdout] = stdout ∘ tt;
   s1 : 1 -> outlet[stdout] = put ∘ <s0, hex|59| ∘ unit>;
 main is s1

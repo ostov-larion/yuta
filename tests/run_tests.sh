@@ -29,11 +29,14 @@ run_prog() { # name source expected_stdout [stdin_file]
   fi
 }
 
-must_fail() { # name source
-  name=$1; src=$2
+must_fail() { # name source [required diagnostic substring]
+  name=$1; src=$2; expected=${3:-}
   if timeout 10 $YUTA $LIB "$src" -o "$TMP/$name.s" 2>"$TMP/$name.err"; then
-    echo "FAIL $name (compiled but must be rejected)"; FAIL=$((FAIL+1))
+    echo "FAIL $name (compiled but must be rejected)"; FAIL=$((FAIL+1)); return
   else
+    if [ -n "$expected" ] && ! grep -F "$expected" "$TMP/$name.err" >/dev/null 2>&1; then
+      echo "FAIL $name (wrong diagnostic: $(head -1 "$TMP/$name.err"))"; FAIL=$((FAIL+1)); return
+    fi
     echo "PASS $name (rejected: $(head -1 "$TMP/$name.err"))"; PASS=$((PASS+1))
   fi
 }
@@ -87,13 +90,83 @@ YUEOF
 must_fail mismatch "$TMP/mismatch.yu"
 
 run_prog el tests/el-check.yu "Y"
+run_prog cubical tests/cubical-check.yu "1"
+run_prog transport tests/transport-check.yu "1"
+run_prog transport_function tests/transport-function-check.yu "1"
+run_prog transport_universe tests/transport-universe-check.yu "1"
+run_prog transport_curry tests/transport-curry-check.yu "c"
+run_prog transport_alias tests/transport-alias-check.yu "1"
+
+cat > "$TMP/path_boundary.yu" <<'YUEOF'
+theory Bad is
+  p : Path I i0 i0 = <i> id;
+main is tt
+YUEOF
+must_fail path_boundary "$TMP/path_boundary.yu"
+
+cat > "$TMP/universe_refl_missing.yu" <<'YUEOF'
+main is refl
+YUEOF
+must_fail universe_refl_missing "$TMP/universe_refl_missing.yu" "universe_refl_missing.yu:1:9: error: refl without an argument needs an expected Path U A A type"
+
+cat > "$TMP/universe_refl_unequal.yu" <<'YUEOF'
+theory Bad is
+  p : Path U bits[8] bits[16] = refl;
+main is tt
+YUEOF
+must_fail universe_refl_unequal "$TMP/universe_refl_unequal.yu" "refl requires equal type endpoints"
+
+cat > "$TMP/universe_refl_term_argument.yu" <<'YUEOF'
+theory Bad is
+  p : Path U bits[8] bits[8] = refl zero8;
+main is tt
+YUEOF
+must_fail universe_refl_term_argument "$TMP/universe_refl_term_argument.yu" "expected Path U bits[8] bits[8]"
+
+cat > "$TMP/universe_refl_distinct_vars.yu" <<'YUEOF'
+theory Bad is
+  use : Path U A B -> 1 = unit;
+  x : 1 = use refl;
+main is x
+YUEOF
+must_fail universe_refl_distinct_vars "$TMP/universe_refl_distinct_vars.yu" "refl requires equal type endpoints"
+
+cat > "$TMP/transport_opaque.yu" <<'YUEOF'
+theory TO is
+  p : Path U bits[8] bits[8];
+  q : bits[8] = apply ∘ <transport ∘ p, zero8>;
+impl TO for x86_64 is
+  p : Path U bits[8] bits[8] = asm| ret |;
+main is put ∘ <stdout ∘ tt, q>;
+YUEOF
+must_fail transport_opaque "$TMP/transport_opaque.yu" "transport_opaque.yu:3:38: error: transport along a non-reflexive path is not computable"
+
+cat > "$TMP/path_opaque.yu" <<'YUEOF'
+theory P is
+  p : Path bits[8] zero8 one8;
+  q : bits[8];
+impl P for x86_64 is
+  p : Path bits[8] zero8 one8 = asm| ret |;
+  q : bits[8] = p @ i0;
+main is q
+YUEOF
+must_fail path_opaque "$TMP/path_opaque.yu" "path_opaque.yu:6:19: error: cannot eliminate an opaque path at runtime"
 
 cat > "$TMP/el_mismatch.yu" <<'YUEOF'
 theory Bad is
-  bad : El N -> El M = id;
+  N : bits[64] = zero64;
+  M : bits[64] = one64;
+  bad : El (N) -> El (M) = id;
 main is bad
 YUEOF
 must_fail el_mismatch "$TMP/el_mismatch.yu"
+
+cat > "$TMP/el_unknown.yu" <<'YUEOF'
+theory Bad is
+  bad : El (Missing) -> El (Missing) = id;
+main is bad
+YUEOF
+must_fail el_unknown "$TMP/el_unknown.yu"
 
 echo "----"
 echo "passed: $PASS  failed: $FAIL"
