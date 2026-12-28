@@ -1,9 +1,15 @@
 -- lib/bits.yu -- machine-word bits[size] operations as a library theory.
--- Representation (ABI): a bits[n] value is a block [n, word]; n <= 64.
--- bconst/bresize take the target size as a bits[64] *value* (its word is
--- the runtime header), because sizes are dependent indices, not values
--- the ASM can see in a type.  sz64/one8/... are derived from literals:
--- utf-8|AAAAAAAA| is a bits[64] whose header (blen) is 64, etc.
+-- Representation: a bits[n] value is a plain machine integer kept in a
+-- register/stack slot, masked to n bits (like u8/u16/u32/u64 in C).
+-- There is NO runtime size header: the size is type-level only.  The
+-- compiler masks results of concrete-size bits operations; library ASM
+-- works on raw words and may assume masked inputs.
+-- Operations whose shift/mask amount depends on the size: specialised
+-- combinators (bcat4/bcat8 append nibble/byte: constant shifts), or an
+-- explicit size-as-value argument (bresize/bconst/bcatS take a bits[64]
+-- whose word is the size).  The size constants below are bootstrapped
+-- from utf-8 bytes via bcat8 so that the hex elaborate (which needs
+-- small constants) stays acyclic.
 theory BITS is
   badd : bits[n] * bits[n] -> bits[n];
   bsub : bits[n] * bits[n] -> bits[n];
@@ -14,28 +20,37 @@ theory BITS is
   bnot : bits[n] -> bits[n];
   beq : bits[n] * bits[n] -> bits[1];
   blt : bits[n] * bits[n] -> bits[1];
-  bcat : bits[n] * bits[m] -> bits[n + m];
+  bcat4 : bits[n] * bits[4] -> bits[n + 4];
+  bcat8 : bits[n] * bits[8] -> bits[n + 8];
+  bcatS : (bits[n] * bits[m]) * bits[64] -> bits[n + m];
   bbyte : bits[n] * bits[64] -> bits[8];
-  blen : bits[n] -> bits[64];
   bsr : bits[n] * bits[64] -> bits[n];
   bshl : bits[n] * bits[64] -> bits[n];
   bsum : bits[1] -> 1 + 1;
   bconst : bits[64] * bits[64] -> bits[m];
   bresize : bits[n] * bits[64] -> bits[m];
-  sz64 : bits[64] = blen ∘ utf-8|AAAAAAAA|;
+  zero8 : bits[8] = bsub ∘ <utf-8|0|, utf-8|0|>;
   one8 : bits[8] = bsub ∘ <utf-8|1|, utf-8|0|>;
-  one64 : bits[64] = bresize ∘ <one8, sz64>;
-  zero64 : bits[64] = bsub ∘ <sz64, sz64>;
+  two8 : bits[8] = badd ∘ <one8, one8>;
+  three8 : bits[8] = badd ∘ <two8, one8>;
+  four8 : bits[8] = badd ∘ <two8, two8>;
+  eight8 : bits[8] = badd ∘ <four8, four8>;
+  nine8 : bits[8] = badd ∘ <eight8, one8>;
+  ten8 : bits[8] = badd ∘ <nine8, one8>;
+  z8 : bits[8] = zero8;
+  o8 : bits[8] = one8;
+  sz8v : bits[64] = bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <zero8, zero8>, zero8>, zero8>, zero8>, zero8>, zero8>, eight8>;
+  sz64 : bits[64] = bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <zero8, zero8>, zero8>, zero8>, zero8>, zero8>, zero8>, utf-8|@|>;
+  one64 : bits[64] = bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <zero8, zero8>, zero8>, zero8>, zero8>, zero8>, zero8>, one8>;
+  zero64 : bits[64] = bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <zero8, zero8>, zero8>, zero8>, zero8>, zero8>, zero8>, zero8>;
   o64 : bits[64] = one64;
   z64 : bits[64] = zero64;
+  three64 : bits[64] = bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <zero8, zero8>, zero8>, zero8>, zero8>, zero8>, zero8>, three8>;
+  four64 : bits[64] = bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <zero8, zero8>, zero8>, zero8>, zero8>, zero8>, zero8>, four8>;
+  eight64 : bits[64] = bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <zero8, zero8>, zero8>, zero8>, zero8>, zero8>, zero8>, eight8>;
+  ten64 : bits[64] = bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <bcat8 ∘ <zero8, zero8>, zero8>, zero8>, zero8>, zero8>, zero8>, ten8>;
   bzero : bits[64] -> bits[m] = bconst ∘ <id, zero64 ∘ unit>;
   bone : bits[64] -> bits[m] = bconst ∘ <id, one64 ∘ unit>;
   ball : bits[64] -> bits[m] = bconst ∘ <id, bnot ∘ zero64 ∘ unit>;
-  z8 : bits[8] = bzero ∘ blen ∘ utf-8|A|;
-  o8 : bits[8] = bone ∘ blen ∘ utf-8|A|;
-  z1 : bits[1] = bzero ∘ one64;
-  o1 : bits[1] = bone ∘ one64;
-  three64 : bits[64] = badd ∘ <badd ∘ <o64, o64>, o64>;
-  four64 : bits[64] = badd ∘ <three64, o64>;
-  eight64 : bits[64] = badd ∘ <four64, four64>;
-  ten64 : bits[64] = badd ∘ <eight64, badd ∘ <o64, o64>>;
+  z1 : bits[1] = bresize ∘ <zero8, one64 ∘ unit>;
+  o1 : bits[1] = bresize ∘ <one8, one64 ∘ unit>;

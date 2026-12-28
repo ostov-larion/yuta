@@ -6,7 +6,7 @@
 -- Names below are point-free morphisms; helpers other than
 -- init/step/chunk/finish are ordinary elaborate-internal definitions.
 elaborate utf-8 of bits[%len * 8] is
-  step : bits[n] * bits[8] -> bits[n + 8] = bcat ∘ <snd, fst>;
+  step : bits[n] * bits[8] -> bits[n + 8] = bcat8;
 
 elaborate hex of bits[%len * 4] is
   d1 : bits[8] = one8;
@@ -18,12 +18,12 @@ elaborate hex of bits[%len * 4] is
   d48 : bits[8] = utf-8|0|;
   d55 : bits[8] = badd ∘ <d48, badd ∘ <d6, d1>>;
   d65 : bits[8] = utf-8|A|;
-  sz4 : bits[64] = bsub ∘ <blen ∘ utf-8|A|, four64>;
+  sz4 : bits[64] = four64;
   lo : (bits[8] * 1) -> bits[4] = bresize ∘ <bsub ∘ <fst, d48 ∘ unit>, sz4 ∘ unit>;
   hi : (bits[8] * 1) -> bits[4] = bresize ∘ <bsub ∘ <fst, d55 ∘ unit>, sz4 ∘ unit>;
   chunk : bits[8] -> bits[4] =
     cases ∘ <<hi, lo>, <id, bsum ∘ blt ∘ <id, d65 ∘ unit>>>;
-  step : bits[n] * bits[4] -> bits[n + 4] = bcat;
+  step : bits[n] * bits[4] -> bits[n + 4] = bcat4;
 
 elaborate rat of bits[64] * bits[64] is
   -- state S = (num * den) * flag, flag : 1 + 1 (inl = still numerator,

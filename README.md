@@ -137,8 +137,21 @@ Primitive combinators in an `impl` layer reduce to `asm|...|` strings
 (e.g. `inr` builds a `[tag=1, payload]` block). The compiler core only
 provides: lexer/parser, elaborate folding, the point-free checker,
 acyclicity/affine/reachability checks, and x86-64 code generation for
-core terms (values are 16-byte blocks; closures are `[code, env]`;
-a bump allocator `__yuta_alloc`; optional `header`/`footer`).
+core terms.
+
+**Representation — there is no runtime.** `bits[n]` values are plain
+machine integers in registers/stack slots, always masked to n bits
+(the `u8`/`u16`/`u32`/`u64` generalisation; the compiler emits the
+mask after concrete-size bits operations). The only other values are
+16-byte blocks — pairs `[fst][snd]`, sums `[tag][payload]`, closures
+`[code][env]` — bump-allocated *inline* (two instructions) from a
+static `.bss` arena by generated code and by library ASM alike. There
+is no allocator function to call. Operations that need a size at
+runtime use specialised combinators (`bcat4`/`bcat8` append a
+nibble/byte with constant shifts) or an explicit size-as-value
+argument (`bresize`, `bconst`, `bcatS`); the size constants in
+`lib/bits.yu` are bootstrapped from `utf-8` bytes so the `hex`
+elaborate stays acyclic.
 
 ## Examples and tests
 
@@ -154,7 +167,10 @@ a bump allocator `__yuta_alloc`; optional `header`/`footer`).
 ## Limitations
 
 - Only the `x86_64` backend exists; `bits[size]` values are ≤ 64 bits
-  in a machine word (sizes are checked, values masked to the size).
+  in a machine word. Values are kept masked to their size; masking is
+  emitted where the size is statically concrete (inside generic
+  definitions with symbolic sizes, producers must stay in range —
+  `bits[64]` arithmetic wraps naturally).
 - Dependent application is limited to nat/tag binders; dependent
   function *values* cannot be composed freely.
 - Affine checking applies to channel-headed binders; the threading

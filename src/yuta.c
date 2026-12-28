@@ -1788,11 +1788,11 @@ static void compileLamCreation(Core *e,SlotEnt *slots,int nslots){
   if(!e->queued){ e->queued=1; PUSH(g_lamQueue,g_lamQN,g_lamQCap,e); }
   if(e->ncap>0){
     for(int i=0;i<e->ncap;i++) emit(" mov rax,[rbp-%d]\n push rax\n",slotOffset(slots,nslots,e->captures[i],e));
-    emit(" mov rdi,%d\n call __yuta_alloc\n",e->ncap*8);
+    emit(" mov rax,[rip+__yuta_arena_ptr]\n add qword ptr [rip+__yuta_arena_ptr],%d\n",e->ncap*8);
     for(int i=e->ncap-1;i>=0;i--){ emit(" pop rcx\n"); emit(" mov [rax+%d],rcx\n",i*8); }
-    emit(" push rax\n mov rdi,16\n call __yuta_alloc\n pop rcx\n mov [rax+8],rcx\n");
+    emit(" push rax\n mov rax,[rip+__yuta_arena_ptr]\n add qword ptr [rip+__yuta_arena_ptr],16\n pop rcx\n mov [rax+8],rcx\n");
   } else {
-    emit(" mov rdi,16\n call __yuta_alloc\n mov qword ptr [rax+8],0\n");
+    emit(" mov rax,[rip+__yuta_arena_ptr]\n add qword ptr [rip+__yuta_arena_ptr],16\n mov qword ptr [rax+8],0\n");
   }
   emit(" lea rcx,[rip+%s]\n mov [rax],rcx\n",e->codeLabel);
 }
@@ -1800,11 +1800,32 @@ static void emitBitsConstEval(long long nbits,unsigned long long word,Core *node
   if(nbits<0||nbits>64) DIE(node->line,node->col,"bits size %lld out of range (0..64)",nbits);
   word&=maskFor(nbits);
   StrBuf tmp; sb_init(&tmp);
-  char wreg[8]; strcpy(wreg,"r9");
-  emitMovImm(&tmp,wreg,word); sb_adds(g_cur,tmp.s);
-  emit(" mov r10,%lld\n mov rdi,16\n call __yuta_alloc\n mov [rax],r10\n mov [rax+8],r9\n",nbits);
+  emitMovImm(&tmp,"rax",word); sb_adds(g_cur,tmp.s);
+}
+/* After evaluating a core node whose (checked) type is bits[n] with a
+ * concrete n, mask the register value to n bits.  bits values are plain
+ * machine integers (like u8/u16/u32/u64 in registers); the invariant is
+ * that they are always kept masked.  Symbolic sizes (inside generic
+ * definitions) cannot be masked statically and are left to the
+ * producers, which mask at concrete instantiations. */
+static void compileCore(Core *e,SlotEnt *slots,int nslots);
+static void compileCoreRaw(Core *e,SlotEnt *slots,int nslots);
+static void emitMaskBits(Core *e){
+  if(!e->type) return;
+  Ty *t=resolveTy(e->type);
+  if(!t||t->kind!=TY_BITS) return;
+  Aff a=affineOf(t->nat);
+  if(a.n!=0) return; /* symbolic size */
+  long long n=a.konst;
+  if(n<=0){ emit(" xor eax,eax\n"); return; }
+  if(n>=64) return;
+  emit(" mov rcx,64\n sub rcx,%lld\n mov rdx,-1\n shr rdx,cl\n and rax,rdx\n",n);
 }
 static void compileCore(Core *e,SlotEnt *slots,int nslots){
+  compileCoreRaw(e,slots,nslots);
+  if(e->kind!=C_BITSCONST) emitMaskBits(e);
+}
+static void compileCoreRaw(Core *e,SlotEnt *slots,int nslots){
   switch(e->kind){
    case C_VAR: emit(" mov rax,[rbp-%d]\n",slotOffset(slots,nslots,e->binderId,e)); return;
    case C_BITSCONST: emitBitsConstEval(e->bitsN,e->bitsW,e); return;
@@ -1822,7 +1843,7 @@ static void compileCore(Core *e,SlotEnt *slots,int nslots){
      compileCore(e->a,slots,nslots);
      emit(" push rax\n");
      compileCore(e->b,slots,nslots);
-     emit(" mov r9,rax\n pop rcx\n push r9\n push rcx\n mov rdi,16\n call __yuta_alloc\n pop rcx\n mov [rax],rcx\n pop rcx\n mov [rax+8],rcx\n");
+     emit(" mov r9,rax\n pop rcx\n mov rax,[rip+__yuta_arena_ptr]\n add qword ptr [rip+__yuta_arena_ptr],16\n mov [rax],rcx\n mov [rax+8],r9\n");
      return;
    case C_CASE:
      compileCore(e->a,slots,nslots); emit(" push rax\n");
@@ -1863,8 +1884,6 @@ static char *generateAsm(void){
   }
   emit(" mov rax,[rip+%s]\n mov rdi,[rax+8]\n mov rcx,[rax]\n lea rax,[rip+__yuta_unit]\n call rcx\n mov eax,60\n xor edi,edi\n syscall\n",cellLabel(mainIdx));
   while(g_lamQHead<g_lamQN){ Core *e=g_lamQueue[g_lamQHead++]; compileLamBodyInto(e); }
-  /* runtime allocator */
-  sb_adds(&g_bodiesBuf,".p2align 4\n__yuta_alloc:\n mov rax,[rip+__yuta_heap_cur]\n lea r8,[rax+rdi]\n mov [rip+__yuta_heap_cur],r8\n ret\n");
   StrBuf out; sb_init(&out);
   AsmBlockLayer *hdr=findBlock(g_headers,g_nHeaders,g_arch,"header",NULL);
   if(hdr){ char *ex=expandUuid(hdr->text); sb_adds(&out,ex); sb_adds(&out,"\n"); }
@@ -1872,7 +1891,7 @@ static char *generateAsm(void){
   sb_adds(&out,g_codeBuf.s);
   sb_adds(&out,g_bodiesBuf.s);
   sb_adds(&out,g_primBuf.s);
-  sb_adds(&out,".data\n.p2align 3\n__yuta_unit:\n .quad 0\n__yuta_heap_cur:\n .quad __yuta_heap\n");
+  sb_adds(&out,".data\n.p2align 3\n__yuta_unit:\n .quad 0\n__yuta_arena_ptr:\n .quad __yuta_arena\n");
   for(int i=0;i<g_nSyms;i++) sb_addf(&out,"%s:\n .quad 0\n",cellLabel(i));
   /* asm closures: walk all cores */
   /* (collected by traversing every core body) */
@@ -1886,7 +1905,7 @@ static char *generateAsm(void){
       if(e->a) PUSH(stack,sn,sc,e->a); if(e->b) PUSH(stack,sn,sc,e->b); if(e->c) PUSH(stack,sn,sc,e->c); if(e->body) PUSH(stack,sn,sc,e->body);
     }
   }
-  sb_adds(&out,".bss\n.p2align 4\n__yuta_heap:\n .space 16777216\n");
+  sb_adds(&out,".bss\n.p2align 4\n__yuta_arena:\n .space 16777216\n");
   AsmBlockLayer *ftr=findBlock(g_footers,g_nFooters,g_arch,"footer",NULL);
   if(ftr){ char *ex=expandUuid(ftr->text); sb_adds(&out,ex); sb_adds(&out,"\n"); }
   sb_adds(&out,".section .note.GNU-stack,\"\",@progbits\n");

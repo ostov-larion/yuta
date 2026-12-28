@@ -1,6 +1,9 @@
 -- lib/ccc-x86_64.yu -- CCC combinators reduced to x86-64 ASM.
 -- ABI: closure = [code, env]; argument in rax, env in rdi, result in rax.
--- __yuta_alloc(rdi=size) -> rax, clobbers rax/rdi/r8 only.
+-- Blocks (pairs/sums/closures, 16 bytes) are bump-allocated inline from
+-- the static arena __yuta_arena_ptr (compiler-provided .bss arena; there
+-- is no allocator function and no runtime):
+--   mov rax, [rip+__yuta_arena_ptr] / add qword ptr [rip+__yuta_arena_ptr], 16
 impl CCC for x86_64 is
   id : A -> A = asm| ret |;
   fst : (A * B) -> A = asm|
@@ -13,25 +16,24 @@ impl CCC for x86_64 is
   |;
   inl : A -> A + B = asm|
     mov rcx, rax
-    mov rdi, 16
-    call __yuta_alloc
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
     mov qword ptr [rax], 0
     mov [rax+8], rcx
     ret
   |;
   inr : B -> A + B = asm|
     mov rcx, rax
-    mov rdi, 16
-    call __yuta_alloc
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
     mov qword ptr [rax], 1
     mov [rax+8], rcx
     ret
   |;
   case : ((A -> C) * (B -> C)) -> ((A + B) -> C) = asm|
-    push rax
-    mov rdi, 16
-    call __yuta_alloc
-    pop rcx
+    mov rcx, rax
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
     lea rdx, [rip+casewrap_%uuid]
     mov [rax], rdx
     mov [rax+8], rcx
@@ -59,44 +61,37 @@ impl CCC for x86_64 is
     jmp rcx
   |;
   curry : ((A * B) -> C) -> A -> B -> C = asm|
-    push rax
-    mov rdi, 16
-    call __yuta_alloc
-    pop rcx
+    mov rcx, rax
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
     lea rdx, [rip+curry1_%uuid]
     mov [rax], rdx
     mov [rax+8], rcx
     ret
     .p2align 4
     curry1_%uuid:
-    push rdi
-    push rax
-    mov rdi, 16
-    call __yuta_alloc
-    pop rcx
-    mov [rax+8], rcx
-    pop rcx
-    mov [rax], rcx
-    push rax
-    mov rdi, 16
-    call __yuta_alloc
-    pop rcx
+    mov r8, rdi
+    mov r9, rax
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov [rax], r8
+    mov [rax+8], r9
+    mov r8, rax
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
     lea rdx, [rip+curry2_%uuid]
     mov [rax], rdx
-    mov [rax+8], rcx
+    mov [rax+8], r8
     ret
     .p2align 4
     curry2_%uuid:
     mov rcx, [rdi]
     mov r9, [rdi+8]
-    push rcx
-    push rax
-    mov rdi, 16
-    call __yuta_alloc
-    pop rcx
-    mov [rax+8], rcx
-    pop rcx
+    mov r8, rax
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
     mov [rax], r9
+    mov [rax+8], r8
     mov rdi, [rcx+8]
     mov rcx, [rcx]
     jmp rcx
@@ -111,10 +106,9 @@ impl CCC for x86_64 is
     syscall
   |;
   fix : ((A -> B) -> (A -> B)) -> A -> B = asm|
-    push rax
-    mov rdi, 16
-    call __yuta_alloc
-    pop rcx
+    mov rcx, rax
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
     lea rdx, [rip+fixwrap_%uuid]
     mov [rax], rdx
     mov [rax+8], rcx
@@ -126,8 +120,8 @@ impl CCC for x86_64 is
     push r13
     mov rbx, rdi
     mov r12, rax
-    mov rdi, 16
-    call __yuta_alloc
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
     lea rcx, [rip+fixwrap_%uuid]
     mov [rax], rcx
     mov [rax+8], rbx
@@ -158,17 +152,11 @@ impl CCC for x86_64 is
     casesleft_%uuid:
     mov rcx, [rcx]
     casesdo_%uuid:
-    push rcx
-    push r8
-    mov rax, [r9+8]
-    push rax
-    mov rdi, 16
-    call __yuta_alloc
-    pop rcx
-    mov [rax+8], rcx
-    pop rcx
-    mov [rax], rcx
-    pop rcx
+    mov r10, [r9+8]
+    mov rax, [rip+__yuta_arena_ptr]
+    add qword ptr [rip+__yuta_arena_ptr], 16
+    mov [rax], r8
+    mov [rax+8], r10
     mov rdi, [rcx+8]
     mov rcx, [rcx]
     jmp rcx
