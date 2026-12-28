@@ -1,0 +1,29 @@
+-- lib/gb-sm83.yu -- Game Boy cartridge plumbing for the sm83 backend:
+-- entry vector, cartridge header and boot code.  All GB-specific
+-- constants live here in the library, never in the compiler.
+-- header for sm83 is emitted before the compiler-printed text:
+-- hardware starts at 0x100, the cartridge header occupies
+-- 0x104..0x14F, executable code starts at 0x150.
+header for sm83 is asm|
+  .org 0x100
+  jp boot
+  .org 0x104
+  .db "YUTA-SM83"
+  .org 0x147
+  .db 0
+  .db 0
+  .db 0
+  .ds 3
+  .checksum
+  .globalchecksum
+  .org 0x150
+boot:
+  di
+  ld sp,0xFFFE
+  ld hl,__yuta_arena
+  ld a,l
+  ld (__yuta_arena_ptr),a
+  ld a,h
+  ld (__yuta_arena_ptr+1),a
+  jp _start
+|;

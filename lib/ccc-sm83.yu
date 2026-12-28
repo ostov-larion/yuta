@@ -1,0 +1,952 @@
+-- lib/ccc-sm83.yu -- CCC combinators for SM83 (Game Boy CPU) in ASM,
+-- plus the footer: __yuta_* routines and static cells.  There is no
+-- runtime: this header/footer/impl text is compiled ahead of time into
+-- one assembly file together with the compiler-printed middle section.
+-- ABI (convention between the printed text and this library):
+--   HL = accumulator (argument in, result out), DE = env pointer,
+--   machine stack = evaluation stack, frame pointer cell __yuta_frame;
+--   logical frame slots (word indices): 0 = saved frame, 1 = env, >=2 locals.
+--   blocks are 2 little-endian words: pair [fst][snd], sum [tag][payload],
+--   closure [code][env]; bump-allocated inline from __yuta_arena_ptr.
+-- Routines taking an inline parameter word read it from the return-address
+-- stream: the compiler prints "call __yuta_foo" followed by ".dw <param>".
+-- A routine entered by call has the return address on top of the stack;
+-- it must account for it (collect it in BC and finish with push bc / ret,
+-- which jumps to a register-held continuation without consuming values
+-- below the return address).
+impl CCC for sm83 is
+  id : A -> A = asm| ret |;
+  fst : (A * B) -> A = asm|
+    ld a,(hl)
+    ld l,a
+    inc hl
+    ld a,(hl)
+    ld h,a
+    ret
+  |;
+  snd : (A * B) -> B = asm|
+    inc hl
+    inc hl
+    ld a,(hl)
+    ld l,a
+    inc hl
+    ld a,(hl)
+    ld h,a
+    ret
+  |;
+  inl : A -> A + B = asm|
+    ld e,l
+    ld d,h
+    ld a,(__yuta_arena_ptr)
+    ld l,a
+    ld a,(__yuta_arena_ptr+1)
+    ld h,a
+    ld (hl),0
+    inc hl
+    ld (hl),0
+    inc hl
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    ld a,l
+    ld (__yuta_arena_ptr),a
+    ld a,h
+    ld (__yuta_arena_ptr+1),a
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ret
+  |;
+  inr : B -> A + B = asm|
+    ld e,l
+    ld d,h
+    ld a,(__yuta_arena_ptr)
+    ld l,a
+    ld a,(__yuta_arena_ptr+1)
+    ld h,a
+    ld (hl),1
+    inc hl
+    ld (hl),0
+    inc hl
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    ld a,l
+    ld (__yuta_arena_ptr),a
+    ld a,h
+    ld (__yuta_arena_ptr+1),a
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ret
+  |;
+  case : ((A -> C) * (B -> C)) -> ((A + B) -> C) = asm|
+    ld e,l
+    ld d,h
+    ld a,(__yuta_arena_ptr)
+    ld l,a
+    ld a,(__yuta_arena_ptr+1)
+    ld h,a
+    ld bc,casewrap_%uuid
+    ld (hl),c
+    inc hl
+    ld (hl),b
+    inc hl
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    ld a,l
+    ld (__yuta_arena_ptr),a
+    ld a,h
+    ld (__yuta_arena_ptr+1),a
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ret
+    casewrap_%uuid:
+    ld a,(hl)
+    or a
+    jr z,caseleft_%uuid
+    inc de
+    inc de
+    jr casegot_%uuid
+    caseleft_%uuid:
+    casegot_%uuid:
+    push de
+    inc hl
+    inc hl
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    ld b,a
+    pop hl
+    push bc
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld b,a
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    pop hl
+    push bc
+    ret
+  |;
+  apply : ((A -> B) * A) -> B = asm|
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    inc hl
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    ld b,a
+    push bc
+    push de
+    ld h,d
+    ld l,e
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld b,a
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    pop hl
+    pop af
+    push bc
+    ret
+  |;
+  curry : ((A * B) -> C) -> A -> B -> C = asm|
+    ld e,l
+    ld d,h
+    ld a,(__yuta_arena_ptr)
+    ld l,a
+    ld a,(__yuta_arena_ptr+1)
+    ld h,a
+    ld bc,curry1_%uuid
+    ld (hl),c
+    inc hl
+    ld (hl),b
+    inc hl
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    ld a,l
+    ld (__yuta_arena_ptr),a
+    ld a,h
+    ld (__yuta_arena_ptr+1),a
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ret
+    curry1_%uuid:
+    push hl
+    ld a,(__yuta_arena_ptr)
+    ld l,a
+    ld a,(__yuta_arena_ptr+1)
+    ld h,a
+    push hl
+    inc hl
+    inc hl
+    inc hl
+    inc hl
+    ld a,l
+    ld (__yuta_arena_ptr),a
+    ld a,h
+    ld (__yuta_arena_ptr+1),a
+    pop hl
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    inc hl
+    pop de
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    push hl
+    ld a,(__yuta_arena_ptr)
+    ld l,a
+    ld a,(__yuta_arena_ptr+1)
+    ld h,a
+    push hl
+    inc hl
+    inc hl
+    inc hl
+    inc hl
+    ld a,l
+    ld (__yuta_arena_ptr),a
+    ld a,h
+    ld (__yuta_arena_ptr+1),a
+    pop hl
+    ld bc,curry2_%uuid
+    ld (hl),c
+    inc hl
+    ld (hl),b
+    inc hl
+    pop de
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ret
+    curry2_%uuid:
+    ld a,(de)
+    inc de
+    ld c,a
+    ld a,(de)
+    inc de
+    ld b,a
+    ld a,(de)
+    inc de
+    ld e,a
+    ld a,(de)
+    ld d,a
+    push bc
+    push hl
+    push de
+    ld a,(__yuta_arena_ptr)
+    ld l,a
+    ld a,(__yuta_arena_ptr+1)
+    ld h,a
+    push hl
+    inc hl
+    inc hl
+    inc hl
+    inc hl
+    ld a,l
+    ld (__yuta_arena_ptr),a
+    ld a,h
+    ld (__yuta_arena_ptr+1),a
+    pop hl
+    pop de
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    inc hl
+    pop de
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    pop de
+    push hl
+    ld h,d
+    ld l,e
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld b,a
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    pop hl
+    push bc
+    ret
+  |;
+  unit : A -> 1 = asm|
+    ld hl,__yuta_unit
+    ret
+  |;
+  void : 0 -> A = asm|
+    voidloop_%uuid:
+    halt
+    jr voidloop_%uuid
+  |;
+  fix : ((A -> B) -> (A -> B)) -> A -> B = asm|
+    ld e,l
+    ld d,h
+    ld a,(__yuta_arena_ptr)
+    ld l,a
+    ld a,(__yuta_arena_ptr+1)
+    ld h,a
+    ld bc,fixwrap_%uuid
+    ld (hl),c
+    inc hl
+    ld (hl),b
+    inc hl
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    ld a,l
+    ld (__yuta_arena_ptr),a
+    ld a,h
+    ld (__yuta_arena_ptr+1),a
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    ret
+    fixwrap_%uuid:
+    push hl
+    push de
+    ld a,(__yuta_arena_ptr)
+    ld l,a
+    ld a,(__yuta_arena_ptr+1)
+    ld h,a
+    push hl
+    inc hl
+    inc hl
+    inc hl
+    inc hl
+    ld a,l
+    ld (__yuta_arena_ptr),a
+    ld a,h
+    ld (__yuta_arena_ptr+1),a
+    pop hl
+    ld bc,fixwrap_%uuid
+    ld (hl),c
+    inc hl
+    ld (hl),b
+    inc hl
+    pop de
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    push hl
+    ld bc,fixcont_%uuid
+    push bc
+    ld h,d
+    ld l,e
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld b,a
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    pop hl
+    push bc
+    ret
+    fixcont_%uuid:
+    pop de
+    push de
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld b,a
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    pop hl
+    push bc
+    ret
+  |;
+  transport : Path A -> A = asm| ret |;
+  cases : (((A * B) -> C) * ((A * D) -> C)) * (A * (B + D)) -> C = asm|
+    ld a,(hl)
+    inc hl
+    ld e,a
+    ld a,(hl)
+    inc hl
+    ld d,a
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    ld b,a
+    push bc
+    push de
+    ld h,b
+    ld l,c
+    ld a,(hl)
+    inc hl
+    ld e,a
+    ld a,(hl)
+    inc hl
+    ld d,a
+    ld a,e
+    ld (__yuta_tmp),a
+    ld a,d
+    ld (__yuta_tmp+1),a
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    ld b,a
+    ld h,b
+    ld l,c
+    ld a,(hl)
+    push af
+    inc hl
+    inc hl
+    ld a,(hl)
+    inc hl
+    ld e,a
+    ld a,(hl)
+    ld d,a
+    ld a,e
+    ld (__yuta_tmp2),a
+    ld a,d
+    ld (__yuta_tmp2+1),a
+    pop af
+    or a
+    jr z,casesleft_%uuid
+    pop hl
+    inc hl
+    inc hl
+    jr casesgot_%uuid
+    casesleft_%uuid:
+    pop hl
+    casesgot_%uuid:
+    pop bc
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld b,a
+    push bc
+    ld a,(__yuta_arena_ptr)
+    ld l,a
+    ld a,(__yuta_arena_ptr+1)
+    ld h,a
+    push hl
+    inc hl
+    inc hl
+    inc hl
+    inc hl
+    ld a,l
+    ld (__yuta_arena_ptr),a
+    ld a,h
+    ld (__yuta_arena_ptr+1),a
+    pop hl
+    ld a,(__yuta_tmp)
+    ld (hl),a
+    inc hl
+    ld a,(__yuta_tmp+1)
+    ld (hl),a
+    inc hl
+    ld a,(__yuta_tmp2)
+    ld (hl),a
+    inc hl
+    ld a,(__yuta_tmp2+1)
+    ld (hl),a
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+    pop de
+    push hl
+    ld h,d
+    ld l,e
+    ld a,(hl)
+    inc hl
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld b,a
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    pop hl
+    push bc
+    ret
+  |;
+footer for sm83 is asm|
+__yuta_imm:
+  pop bc
+  ld a,(bc)
+  inc bc
+  ld l,a
+  ld a,(bc)
+  inc bc
+  ld h,a
+  push bc
+  ret
+__yuta_push:
+  pop bc
+  push hl
+  push bc
+  ret
+__yuta_pop:
+  pop bc
+  pop hl
+  push bc
+  ret
+__yuta_pair:
+  pop bc
+  pop de
+  push hl
+  ld a,(__yuta_arena_ptr)
+  ld l,a
+  ld a,(__yuta_arena_ptr+1)
+  ld h,a
+  push hl
+  inc hl
+  inc hl
+  inc hl
+  inc hl
+  ld a,l
+  ld (__yuta_arena_ptr),a
+  ld a,h
+  ld (__yuta_arena_ptr+1),a
+  pop hl
+  ld (hl),e
+  inc hl
+  ld (hl),d
+  inc hl
+  pop de
+  ld (hl),e
+  inc hl
+  ld (hl),d
+  ld a,l
+  ld (__yuta_arena_ptr),a
+  ld a,h
+  ld (__yuta_arena_ptr+1),a
+  dec hl
+  dec hl
+  dec hl
+  dec hl
+  push bc
+  ret
+__yuta_mkblock:
+  pop bc
+  ld a,(bc)
+  inc bc
+  ld e,a
+  ld a,(bc)
+  inc bc
+  ld a,d
+  or a
+  jr nz,mkb_have_%uuid
+  ld a,e
+  or a
+  jr nz,mkb_have_%uuid
+  ld hl,0
+  push bc
+  ret
+  mkb_have_%uuid:
+  ld a,e
+  ld (__yuta_tmp),a
+  ld a,d
+  ld (__yuta_tmp+1),a
+  ld a,(__yuta_arena_ptr)
+  ld l,a
+  ld a,(__yuta_arena_ptr+1)
+  ld h,a
+  add hl,de
+  add hl,de
+  ld a,l
+  ld (__yuta_arena_ptr),a
+  ld a,h
+  ld (__yuta_arena_ptr+1),a
+  dec hl
+  dec hl
+  mkb_loop_%uuid:
+  pop de
+  ld (hl),e
+  inc hl
+  ld (hl),d
+  dec hl
+  dec hl
+  ld a,(__yuta_tmp)
+  dec a
+  ld (__yuta_tmp),a
+  jr nz,mkb_loop_%uuid
+  ld a,(__yuta_tmp+1)
+  or a
+  jr z,mkb_done_%uuid
+  dec a
+  ld (__yuta_tmp+1),a
+  jr mkb_loop_%uuid
+  mkb_done_%uuid:
+  inc hl
+  inc hl
+  push bc
+  ret
+__yuta_mklam:
+  pop bc
+  ld a,(bc)
+  inc bc
+  ld e,a
+  ld a,(bc)
+  inc bc
+  push hl
+  ld a,(__yuta_arena_ptr)
+  ld l,a
+  ld a,(__yuta_arena_ptr+1)
+  ld h,a
+  push hl
+  inc hl
+  inc hl
+  inc hl
+  inc hl
+  ld a,l
+  ld (__yuta_arena_ptr),a
+  ld a,h
+  ld (__yuta_arena_ptr+1),a
+  pop hl
+  ld (hl),e
+  inc hl
+  ld (hl),d
+  inc hl
+  pop de
+  ld (hl),e
+  inc hl
+  ld (hl),d
+  ld a,l
+  ld (__yuta_arena_ptr),a
+  ld a,h
+  ld (__yuta_arena_ptr+1),a
+  dec hl
+  dec hl
+  dec hl
+  dec hl
+  push bc
+  ret
+__yuta_callind:
+  pop bc
+  push hl
+  pop de
+  pop hl
+  push bc
+  push de
+  ld a,(hl)
+  inc hl
+  ld c,a
+  ld a,(hl)
+  inc hl
+  ld b,a
+  ld e,(hl)
+  inc hl
+  ld d,(hl)
+  pop hl
+  push bc
+  ret
+__yuta_case:
+  pop bc
+  pop de
+  push de
+  ld a,(hl)
+  push af
+  inc hl
+  inc hl
+  ld a,(hl)
+  inc hl
+  ld e,a
+  ld a,(hl)
+  ld d,a
+  ld a,e
+  ld (__yuta_tmp),a
+  ld a,d
+  ld (__yuta_tmp+1),a
+  pop af
+  or a
+  jr nz,case_right_%uuid
+  pop de
+  pop hl
+  jr case_apply_%uuid
+  case_right_%uuid:
+  pop hl
+  pop de
+  case_apply_%uuid:
+  push bc
+  ld a,(__yuta_tmp)
+  ld c,a
+  ld a,(__yuta_tmp+1)
+  ld b,a
+  push bc
+  ld a,(hl)
+  inc hl
+  ld c,a
+  ld a,(hl)
+  inc hl
+  ld b,a
+  ld e,(hl)
+  inc hl
+  ld d,(hl)
+  pop hl
+  push bc
+  ret
+__yuta_mask:
+  pop bc
+  ld a,(bc)
+  inc bc
+  ld e,a
+  ld a,(bc)
+  inc bc
+  ld a,d
+  or a
+  jr nz,mask_done_%uuid
+  ld a,e
+  cp 16
+  jr nc,mask_done_%uuid
+  or a
+  jr z,mask_zero_%uuid
+  cp 9
+  jr c,mask_lo_%uuid
+  sub a,8
+  ld b,a
+  ld a,1
+  mask_shl1_%uuid:
+  sla a
+  dec b
+  jr nz,mask_shl1_%uuid
+  dec a
+  ld e,a
+  ld a,h
+  and a,e
+  ld h,a
+  jr mask_done_%uuid
+  mask_lo_%uuid:
+  ld b,a
+  ld a,1
+  mask_shl2_%uuid:
+  sla a
+  dec b
+  jr nz,mask_shl2_%uuid
+  dec a
+  ld e,a
+  ld a,l
+  and a,e
+  ld l,a
+  ld h,0
+  jr mask_done_%uuid
+  mask_zero_%uuid:
+  ld hl,0
+  mask_done_%uuid:
+  push bc
+  ret
+__yuta_enter:
+  pop bc
+  ld a,l
+  ld (__yuta_tmp3),a
+  ld a,h
+  ld (__yuta_tmp3+1),a
+  ld a,(bc)
+  inc bc
+  ld (__yuta_tmp),a
+  ld a,(bc)
+  inc bc
+  ld (__yuta_tmp+1),a
+  ld hl,sp+0
+  enter_loop_%uuid:
+  dec hl
+  dec hl
+  ld a,(__yuta_tmp)
+  dec a
+  ld (__yuta_tmp),a
+  jr nz,enter_loop_%uuid
+  ld a,(__yuta_tmp+1)
+  or a
+  jr z,enter_done_%uuid
+  dec a
+  ld (__yuta_tmp+1),a
+  jr enter_loop_%uuid
+  enter_done_%uuid:
+  ld a,(__yuta_frame)
+  ld (hl),a
+  inc hl
+  ld a,(__yuta_frame+1)
+  ld (hl),a
+  inc hl
+  ld a,e
+  ld (hl),a
+  inc hl
+  ld a,d
+  ld (hl),a
+  dec hl
+  dec hl
+  dec hl
+  dec hl
+  ld a,l
+  ld (__yuta_frame),a
+  ld a,h
+  ld (__yuta_frame+1),a
+  ld sp,hl
+  ld a,(__yuta_tmp3)
+  ld l,a
+  ld a,(__yuta_tmp3+1)
+  ld h,a
+  push bc
+  ret
+__yuta_leave:
+  pop bc
+  ld a,(bc)
+  inc bc
+  ld e,a
+  ld a,(bc)
+  inc bc
+  ld a,(__yuta_frame)
+  ld l,a
+  ld a,(__yuta_frame+1)
+  ld h,a
+  ld a,(hl)
+  inc hl
+  ld (__yuta_tmp),a
+  ld a,(hl)
+  dec hl
+  ld (__yuta_tmp+1),a
+  add hl,de
+  add hl,de
+  ld a,l
+  ld (__yuta_tmp2),a
+  ld a,h
+  ld (__yuta_tmp2+1),a
+  ld a,(__yuta_tmp)
+  ld (__yuta_frame),a
+  ld a,(__yuta_tmp+1)
+  ld (__yuta_frame+1),a
+  ld a,(__yuta_tmp2)
+  ld l,a
+  ld a,(__yuta_tmp2+1)
+  ld h,a
+  ld sp,hl
+  push bc
+  ret
+__yuta_loadslot:
+  pop bc
+  ld a,(bc)
+  inc bc
+  ld e,a
+  ld a,(bc)
+  inc bc
+  ld a,(__yuta_frame)
+  ld l,a
+  ld a,(__yuta_frame+1)
+  ld h,a
+  add hl,de
+  add hl,de
+  ld a,(hl)
+  ld l,a
+  inc hl
+  ld a,(hl)
+  ld h,a
+  push bc
+  ret
+__yuta_storeslot:
+  pop bc
+  ld a,(bc)
+  inc bc
+  ld e,a
+  ld a,(bc)
+  inc bc
+  push hl
+  ld a,(__yuta_frame)
+  ld l,a
+  ld a,(__yuta_frame+1)
+  ld h,a
+  add hl,de
+  add hl,de
+  pop de
+  ld (hl),e
+  inc hl
+  ld (hl),d
+  ld h,d
+  ld l,e
+  push bc
+  ret
+__yuta_wordidx:
+  pop bc
+  ld a,(bc)
+  inc bc
+  ld e,a
+  ld a,(bc)
+  inc bc
+  add hl,de
+  add hl,de
+  ld a,(hl)
+  ld l,a
+  inc hl
+  ld a,(hl)
+  ld h,a
+  push bc
+  ret
+__yuta_storecell:
+  pop bc
+  ld a,(bc)
+  inc bc
+  ld e,a
+  ld a,(bc)
+  inc bc
+  ld a,l
+  ld (de),a
+  inc de
+  ld a,h
+  ld (de),a
+  push bc
+  ret
+__yuta_exit:
+  halt
+  jr __yuta_exit
+.section wram
+__yuta_unit: .ds 2
+__yuta_arena_ptr: .ds 2
+__yuta_frame: .ds 2
+__yuta_tmp: .ds 2
+__yuta_tmp2: .ds 2
+__yuta_tmp3: .ds 2
+__yuta_arena: .ds 4096
+.section rom
+|;

@@ -161,3 +161,174 @@ impl CCC for x86_64 is
     mov rcx, [rcx]
     jmp rcx
   |;
+
+-- header/footer for x86_64: dialect setup, ABI routines (__yuta_*)
+-- and static data.  The compiler prints only labels/calls/.dw/.cell and
+-- calls these routines; all x86-64 instructions live here and in the
+-- combinator asm blocks above.  ABI: accumulator rax, env rdi, machine
+-- stack is the evaluation stack, frame pointer rbp; logical frame slots
+-- (word indices): 0 = saved frame (managed by enter), 1 = env, >=2 locals.
+-- Routines taking an inline parameter word read it from the return-address
+-- stream: the compiler emits "call __yuta_foo" followed by ".dw <param>".
+header for x86_64 is asm|
+.intel_syntax noprefix
+.text
+.globl _start
+|;
+footer for x86_64 is asm|
+__yuta_imm:
+  pop rcx
+  mov rax, [rcx]
+  add rcx, 8
+  jmp rcx
+__yuta_push:
+  pop rcx
+  push rax
+  jmp rcx
+__yuta_pop:
+  pop rcx
+  pop rax
+  jmp rcx
+__yuta_pair:
+  pop rcx
+  pop rsi
+  mov r9, rax
+  mov rax, [rip+__yuta_arena_ptr]
+  add qword ptr [rip+__yuta_arena_ptr], 16
+  mov [rax], rsi
+  mov [rax+8], r9
+  jmp rcx
+__yuta_mkblock:
+  pop rcx
+  mov rdx, [rcx]
+  add rcx, 8
+  test rdx, rdx
+  jne mkb_have_%uuid
+  xor eax, eax
+  jmp rcx
+  mkb_have_%uuid:
+  mov rax, [rip+__yuta_arena_ptr]
+  lea r8, [rdx*8]
+  add qword ptr [rip+__yuta_arena_ptr], r8
+  lea r10, [rax+rdx*8-8]
+  mkb_loop_%uuid:
+  pop r11
+  mov [r10], r11
+  sub r10, 8
+  dec rdx
+  jne mkb_loop_%uuid
+  jmp rcx
+__yuta_mklam:
+  pop rcx
+  mov rdx, [rcx]
+  add rcx, 8
+  mov r8, rax
+  mov rax, [rip+__yuta_arena_ptr]
+  add qword ptr [rip+__yuta_arena_ptr], 16
+  mov [rax], rdx
+  mov [rax+8], r8
+  jmp rcx
+__yuta_callind:
+  pop rdx
+  pop rcx
+  push rdx
+  mov rdi, [rcx+8]
+  mov rcx, [rcx]
+  jmp rcx
+__yuta_case:
+  pop rdx
+  pop rsi
+  pop rcx
+  mov r8, [rax+8]
+  cmp qword ptr [rax], 0
+  jne case_right_%uuid
+  mov rdi, [rcx+8]
+  mov rcx, [rcx]
+  push rdx
+  mov rax, r8
+  jmp rcx
+  case_right_%uuid:
+  mov rdi, [rsi+8]
+  mov rcx, [rsi]
+  push rdx
+  mov rax, r8
+  jmp rcx
+__yuta_mask:
+  pop r10
+  mov rdx, [r10]
+  add r10, 8
+  test rdx, rdx
+  jne mask_ne_%uuid
+  xor eax, eax
+  jmp r10
+  mask_ne_%uuid:
+  cmp rdx, 64
+  jae mask_ret_%uuid
+  mov rcx, rdx
+  mov r9, -1
+  shr r9, cl
+  and rax, r9
+  mask_ret_%uuid:
+  jmp r10
+__yuta_enter:
+  pop rcx
+  mov rdx, [rcx]
+  add rcx, 8
+  push rbp
+  mov rbp, rsp
+  shl rdx, 3
+  sub rsp, rdx
+  mov qword ptr [rbp-16], rdi
+  jmp rcx
+__yuta_leave:
+  pop rcx
+  add rcx, 8
+  mov rsp, rbp
+  pop rbp
+  jmp rcx
+__yuta_loadslot:
+  pop rcx
+  mov rdx, [rcx]
+  add rcx, 8
+  lea rax, [rbp-8]
+  shl rdx, 3
+  sub rax, rdx
+  mov rax, [rax]
+  jmp rcx
+__yuta_storeslot:
+  pop rcx
+  mov rdx, [rcx]
+  add rcx, 8
+  lea rsi, [rbp-8]
+  shl rdx, 3
+  sub rsi, rdx
+  mov [rsi], rax
+  jmp rcx
+__yuta_wordidx:
+  pop rcx
+  mov rdx, [rcx]
+  add rcx, 8
+  shl rdx, 3
+  mov rax, [rax+rdx]
+  jmp rcx
+__yuta_storecell:
+  pop rcx
+  mov rdx, [rcx]
+  add rcx, 8
+  mov [rdx], rax
+  jmp rcx
+__yuta_exit:
+  mov eax, 60
+  xor edi, edi
+  syscall
+.data
+__yuta_unit:
+  .quad 0
+__yuta_arena_ptr:
+  .quad __yuta_arena
+.bss
+__yuta_arena:
+  .space 16777216
+.text
+.section .note.GNU-stack,"",@progbits
+|;
