@@ -1,7 +1,7 @@
 # `yuta` Standard Library Architecture
 
-Modelled on the layered standard library design of systems languages such as
-Rust (`core` → `alloc` → `std` + PAL):
+Layered design separating platform-independent theories from OS conduits and
+architecture-specific implementations:
 
 1. **Core layer (freestanding, no OS, no heap, no machine word widths)**
    - `ccc.yu` — bicartesian closed core (`id`, `fst`, `snd`, `inl`, `inr`, `case`, `apply`, `curry`, `unit`, `void`, `fix`, `transport`).
