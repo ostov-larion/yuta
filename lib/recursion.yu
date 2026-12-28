@@ -1,0 +1,29 @@
+-- lib/recursion.yu -- recursion schemes for yuta (F-algebraic combinators).
+-- Includes the classic folds, unfolds, refolds, and primitive/course-of-value
+-- schemes over polynomial functors.
+theory Recursion is
+  protecting CCC;
+
+  -- Catamorphism (fold):   (F A -> A) -> Fix F -> A
+  cata : ((B -> A) -> (C -> A)) -> (C -> A);
+
+  -- Anamorphism (unfold):  (A -> F A) -> A -> Fix F
+  ana  : ((A -> B) -> (A -> C)) -> (A -> C);
+
+  -- Hylomorphism (refold): (F B -> B) -> (A -> F A) -> A -> B
+  hylo : (B -> B) -> (A -> A) -> (A -> B);
+
+  -- Paramorphism (fold with access to original substructure).
+  para : ((C * A) -> A) -> C -> A;
+
+  -- Apomorphism (unfold with early termination).
+  apo  : (A -> (C + A)) -> A -> C;
+
+  -- Histomorphism (course-of-value fold via Cofree / annotated history).
+  histo : ((C * A) -> A) -> C -> A;
+
+  -- Futumorphism (course-of-value unfold via Free / multi-step emission).
+  futu : (A -> (C + A)) -> A -> C;
+
+  -- Zygomorphism (fold assisted by an auxiliary fold).
+  zygo : (B -> B) -> ((B * A) -> A) -> C -> A;

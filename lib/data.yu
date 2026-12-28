@@ -1,0 +1,43 @@
+-- lib/data.yu -- standard algebraic data types for yuta.
+-- Signatures follow yuta's bicartesian-closed point-free core:
+--   1 (unit), 0 (empty), * (product), + (sum), -> (exponential), bits[n].
+theory Data is
+  protecting CCC;
+
+  -- Booleans: 1 + 1 (inl = false, inr = true).
+  boolFalse : 1 -> (1 + 1) = inl;
+  boolTrue  : 1 -> (1 + 1) = inr;
+  boolNot   : (1 + 1) -> (1 + 1) = case ∘ <inr, inl>;
+  boolAnd   : ((1 + 1) * (1 + 1)) -> (1 + 1);
+  boolOr    : ((1 + 1) * (1 + 1)) -> (1 + 1);
+
+  -- Basic numeric & scalar types (represented over bits[64] / pairs / sums).
+  type Nat      = bits[64];
+  type NatPlus  = bits[64];
+  type Int      = bits[64];
+  type IntPlus  = bits[64];
+  type Rat      = bits[64] * bits[64];
+  type Irrat    = bits[64] * bits[64];
+  type Complex  = bits[64] * bits[64];
+  type Char     = bits[8];
+  type String   = bits[64] * bits[64]; -- (ptr, len)
+  type Vec      = bits[64] * bits[64]; -- (ptr, len)
+  type Matrix   = bits[64] * (bits[64] * bits[64]); -- (ptr, (rows, cols))
+
+  -- Constructors & projections.
+  natZero : 1 -> bits[64];
+  natSucc : bits[64] -> bits[64];
+  intNeg  : bits[64] -> bits[64];
+  ratMk   : (bits[64] * bits[64]) -> (bits[64] * bits[64]) = id;
+  ratNum  : (bits[64] * bits[64]) -> bits[64] = fst;
+  ratDen  : (bits[64] * bits[64]) -> bits[64] = snd;
+  cplxMk  : (bits[64] * bits[64]) -> (bits[64] * bits[64]) = id;
+  cplxRe  : (bits[64] * bits[64]) -> bits[64] = fst;
+  cplxIm  : (bits[64] * bits[64]) -> bits[64] = snd;
+  strPtr  : (bits[64] * bits[64]) -> bits[64] = fst;
+  strLen  : (bits[64] * bits[64]) -> bits[64] = snd;
+  vecPtr  : (bits[64] * bits[64]) -> bits[64] = fst;
+  vecLen  : (bits[64] * bits[64]) -> bits[64] = snd;
+  matPtr  : (bits[64] * (bits[64] * bits[64])) -> bits[64] = fst;
+  matRows : (bits[64] * (bits[64] * bits[64])) -> bits[64] = fst ∘ snd;
+  matCols : (bits[64] * (bits[64] * bits[64])) -> bits[64] = snd ∘ snd;

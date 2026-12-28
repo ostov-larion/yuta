@@ -1,0 +1,22 @@
+-- lib/parser.yu -- parser combinators for yuta.
+-- A parser is a function (String -> (1 + (A * String))), where String is
+-- represented as (ptr : bits[64], len : bits[64]).
+theory Parser is
+  protecting CCC;
+
+  -- Core combinators.
+  pPure    : A -> (((bits[64] * bits[64]) -> (1 + (A * (bits[64] * bits[64])))));
+  pFail    : 1 -> (((bits[64] * bits[64]) -> (1 + (A * (bits[64] * bits[64])))));
+  pBind    : (((bits[64] * bits[64]) -> (1 + (A * (bits[64] * bits[64])))) *
+              (A -> ((bits[64] * bits[64]) -> (1 + (B * (bits[64] * bits[64]))))))
+             -> ((bits[64] * bits[64]) -> (1 + (B * (bits[64] * bits[64]))));
+  pAlt     : (((bits[64] * bits[64]) -> (1 + (A * (bits[64] * bits[64])))) *
+              ((bits[64] * bits[64]) -> (1 + (A * (bits[64] * bits[64])))))
+             -> ((bits[64] * bits[64]) -> (1 + (A * (bits[64] * bits[64]))));
+  pSatisfy : (bits[8] -> (1 + 1)) -> ((bits[64] * bits[64]) -> (1 + (bits[8] * (bits[64] * bits[64]))));
+  pChar    : bits[8] -> ((bits[64] * bits[64]) -> (1 + (bits[8] * (bits[64] * bits[64]))));
+  pMany    : ((bits[64] * bits[64]) -> (1 + (A * (bits[64] * bits[64]))))
+             -> ((bits[64] * bits[64]) -> (1 + ((bits[64] * bits[64]) * (bits[64] * bits[64]))));
+  pSepBy   : (((bits[64] * bits[64]) -> (1 + (A * (bits[64] * bits[64])))) *
+              ((bits[64] * bits[64]) -> (1 + (B * (bits[64] * bits[64])))))
+             -> ((bits[64] * bits[64]) -> (1 + ((bits[64] * bits[64]) * (bits[64] * bits[64]))));

@@ -1,0 +1,34 @@
+-- lib/sys-io.yu -- conduit-based system programming IO for ELF64 (x86_64).
+-- All IO channels are affine conduits (inlet[tag] / outlet[tag]) threaded
+-- linearly through operations so they can never be duplicated.
+theory SysIO is
+  protecting CCC;
+  extending IO;
+
+  -- File descriptors / paths represented as (ptr : bits[64], len : bits[64]).
+  openRead  : (bits[64] * bits[64]) -> (1 + inlet[fd]);
+  openWrite : (bits[64] * bits[64]) -> (1 + outlet[fd]);
+  closeIn   : inlet[fd] -> 1;
+  closeOut  : outlet[fd] -> 1;
+  seekIn    : (inlet[fd] * bits[64]) -> inlet[fd];
+  seekOut   : (outlet[fd] * bits[64]) -> outlet[fd];
+
+  -- Bulk conduit read/write.
+  readByte  : inlet[fd] -> (1 + (inlet[fd] * bits[8]));
+  writeByte : (outlet[fd] * bits[8]) -> outlet[fd];
+  flushOut  : outlet[fd] -> outlet[fd];
+
+  -- Filesystem & process conduits.
+  sysExit   : bits[64] -> 0;
+  sysArgv   : 1 -> (bits[64] * bits[64]);
+  sysEnv    : (bits[64] * bits[64]) -> (1 + (bits[64] * bits[64]));
+  sysStat   : (bits[64] * bits[64]) -> (1 + (bits[64] * bits[64]));
+  sysMkdir  : (bits[64] * bits[64]) -> (1 + 1);
+  sysUnlink : (bits[64] * bits[64]) -> (1 + 1);
+
+  -- Network socket conduits.
+  sockOpen   : bits[64] -> (1 + (inlet[sock] * outlet[sock]));
+  sockBind   : ((inlet[sock] * outlet[sock]) * bits[64]) -> (1 + (inlet[sock] * outlet[sock]));
+  sockListen : ((inlet[sock] * outlet[sock]) * bits[64]) -> (1 + (inlet[sock] * outlet[sock]));
+  sockAccept : (inlet[sock] * outlet[sock]) -> (1 + (inlet[conn] * outlet[conn]));
+  sockClose  : (inlet[conn] * outlet[conn]) -> 1;
