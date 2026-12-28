@@ -1,9 +1,14 @@
 /* yuta -- a minimalist compiler for a bicartesian-closed categorical language.
  *
  * Single-file C11 implementation.  See README.md for the language definition.
- * Pipeline: lexer/parser -> elaborate literals -> desugar to a small core
+ * Pipeline: scannerless parser -> elaborate literals -> desugar to a small core
  * calculus -> unification type checker (dependent bits sizes/tags, affine
- * usage check, acyclicity check) -> x86-64 GAS assembly.
+ * usage check, acyclicity check) -> architecture-neutral assembly.
+ * The compiler knows NO architecture: it emits plain assembly text made
+ * of labels, call/ret, .dw/.cell data and calls to __yuta_* ABI routines
+ * (defined by the backend library for the selected --arch); specialized
+ * assembler tools (gasm, smasm, ...) assemble that text.  Raw asm blocks
+ * and header/footer layers from libraries pass through verbatim.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
@@ -343,7 +348,7 @@ static int shareableTy(Ty *t){
 }
 
 /* ------------------------------------------------------------- surface AST */
-enum { SA_NAME, SA_LAM, SA_APP, SA_PAIR, SA_CASE, SA_COMP, SA_LIT, SA_ASM, SA_BITSCONST };
+enum { SA_NAME, SA_LAM, SA_APP, SA_PAIR, SA_CASE, SA_COMP, SA_LIT, SA_ASM, SA_BITSCONST, SA_MIXFIX };
 typedef struct Pattern Pattern;
 struct Pattern { int isPair; char *name; Pattern *l,*r; };
 typedef struct Expr Expr;
@@ -352,6 +357,7 @@ struct Expr {
   char *name;          /* SA_NAME */
   Pattern *pat;        /* SA_LAM */
   Expr *a,*b;          /* app/pair/case/comp children; lam body in a */
+  Expr **args; int nargs; /* SA_MIXFIX: hole subterms in order (name = pattern) */
   char *tag; char *raw; size_t rawlen; /* SA_LIT */
   char *asmText;       /* SA_ASM */
   long long bitsN; unsigned long long bitsW; /* SA_BITSCONST */
@@ -361,6 +367,7 @@ struct Expr {
 static Expr *mkExpr(int kind,int line,int col){ Expr *e=xmalloc(sizeof *e); memset(e,0,sizeof *e); e->kind=kind; e->line=line; e->col=col; e->symIdx=-1; return e; }
 static Expr *mkNameE(const char *n,int line,int col){ Expr *e=mkExpr(SA_NAME,line,col); e->name=xstrdup(n); return e; }
 static Expr *mkBinE(int kind,Expr *a,Expr *b,int line,int col){ Expr *e=mkExpr(kind,line,col); e->a=a; e->b=b; return e; }
+static Expr *mkMixE(const char *pat,Expr **args,int nargs,int line,int col){ Expr *e=mkExpr(SA_MIXFIX,line,col); e->name=xstrdup(pat); e->args=args; e->nargs=nargs; return e; }
 
 /* type AST */
 enum { TA_VAR, TA_UNIT, TA_EMPTY, TA_INTERVAL, TA_PROD, TA_SUM, TA_ARROW, TA_BITS,
@@ -394,341 +401,718 @@ static char *g_arch="x86_64";
 
 #define PUSH(arr,n,cap,item) do{ if((n)>=(cap)){(cap)=(cap)?(cap)*2:8; (arr)=xrealloc((arr),(cap)*sizeof *(arr));} (arr)[(n)++]=(item); }while(0)
 
-/* ------------------------------------------------------------------ lexer */
-enum { LT_EOF, LT_NL, LT_IDENT, LT_NUM, LT_LITERAL, LT_ASM,
-       LT_ARROW, LT_TIMES, LT_PLUS, LT_MINUS, LT_LPAREN, LT_RPAREN, LT_LBRACK, LT_RBRACK,
-       LT_LT, LT_GT, LT_COMMA, LT_SEMI, LT_COLON, LT_EQ, LT_DOT, LT_BACKSLASH, LT_COMP, LT_PERCENT };
-typedef struct { int kind; char *text; char *raw; size_t rawlen; long long num; int line,col; } Token;
-typedef struct {
-  const char *src; size_t len,pos; int line,col; const char *filename;
-  Token toks[3];
-} Lexer;
-static Lexer g_lex;
+/* --------------------------------------------------- scannerless parser
+ * There is no lexer and no token stream: every parsing function works
+ * directly on the source characters, skipping whitespace and comments
+ * itself where the grammar allows them.  Backtracking (lookahead and
+ * mixfix matching) is done by saving and restoring the character
+ * cursor.  Newlines are significant at bracket depth 0 (they terminate
+ * a definition and stop juxtaposition); inside brackets (g_depth > 0)
+ * they are plain whitespace.
+ *
+ * Combinator names are mixfix patterns: literal chunks made of
+ * arbitrary symbols, separated by holes written '_':
+ *     _+_      [_]      #myfn_      plainname
+ * A declaration  PATTERN : type = body;  registers the pattern before
+ * the body is parsed; at use sites the pattern is matched literally
+ * (whitespace may surround chunks; each hole parses a full chain that
+ * stops before the chunk which follows it).  A pattern whose first
+ * element is a hole acts as an infix/postfix operator in a chain; a
+ * pattern starting with a chunk acts as a prefix/wrapped form in a
+ * factor.  A chain is one right-associative sequence of @/∘,
+ * juxtaposition and mixfix operators (APL-style: no precedence, the
+ * rightmost operator applies first).  A hole is a maximal run of '_'
+ * not flanked by identifier characters on both sides, so plain names
+ * like my_func stay intact.  Structural forms win over colliding
+ * patterns: '(' grouping, '<f, g>' pairing, '[f, g]' case (a '[' form
+ * without a comma falls back to mixfix matching, so [_] works), and
+ * TAG|raw| literals. */
+static const char *g_scSrc=NULL; static size_t g_scLen=0,g_scPos=0;
+static int g_scLine=1,g_scCol=1;
+static int g_depth=0;
 static int g_parseEmbedded=0;
-
-static unsigned char lexPeekAt(size_t off){ size_t p=g_lex.pos+off; return p<g_lex.len?(unsigned char)g_lex.src[p]:0; }
-static void lexAdv(void){
-  if(g_lex.pos>=g_lex.len) return;
-  unsigned char c=(unsigned char)g_lex.src[g_lex.pos++];
-  if(c=='\n'){ g_lex.line++; g_lex.col=1; } else g_lex.col++;
+typedef struct { size_t pos; int line,col,depth; } ScSave;
+static Expr *parseChain(void);
+static Expr *parseFactor(void);
+static Expr *parseExpr(void);
+static TypeAST *parseType(void);
+static unsigned char scAt(size_t off){ size_t p=g_scPos+off; return p<g_scLen?(unsigned char)g_scSrc[p]:0; }
+static unsigned char scCur(void){ return scAt(0); }
+static void scAdv(void){
+  if(g_scPos>=g_scLen) return;
+  unsigned char c=(unsigned char)g_scSrc[g_scPos++];
+  if(c=='\n'){ g_scLine++; g_scCol=1; } else g_scCol++;
 }
-static int isIdentStart(unsigned char c){ return isalpha(c)||c=='_'; }
-static int isIdentChar(unsigned char c){ return isalnum(c)||c=='_'; }
-static void lexNext(Token *tok){
-  memset(tok,0,sizeof *tok);
-  for(;;){
-    unsigned char c=lexPeekAt(0);
-    if(c==0){ tok->kind=LT_EOF; tok->line=g_lex.line; tok->col=g_lex.col; return; }
-    if(c==' '||c=='\t'||c=='\r'){ lexAdv(); continue; }
-    /* comments: -- to eol, and APL diamond-comment */
-    if(c=='-'&&lexPeekAt(1)=='-'&&lexPeekAt(2)!='>'){ while(lexPeekAt(0)&&lexPeekAt(0)!='\n') lexAdv(); continue; }
-    if(c==0xE2&&lexPeekAt(1)==0x8D&&lexPeekAt(2)==0x9D){ while(lexPeekAt(0)&&lexPeekAt(0)!='\n') lexAdv(); continue; }
-    break;
-  }
-  tok->line=g_lex.line; tok->col=g_lex.col;
-  unsigned char c=lexPeekAt(0);
-  if(c=='\n'){ lexAdv(); tok->kind=LT_NL; return; }
-  if(isIdentStart(c)){
-    size_t start=g_lex.pos;
-    while(lexPeekAt(0)){
-      unsigned char ch=lexPeekAt(0);
-      if(isIdentChar(ch)){ lexAdv(); continue; }
-      if(ch=='-'&&isIdentChar(lexPeekAt(1))){ lexAdv(); continue; }
-      break;
-    }
-    char *id=xstrndup2(g_lex.src+start,g_lex.pos-start);
-    tok->text=id;
-    if(lexPeekAt(0)=='|'){
-      lexAdv(); /* opening | */
-      size_t rstart=g_lex.pos;
-      while(lexPeekAt(0)&&lexPeekAt(0)!='|') lexAdv();
-      if(!lexPeekAt(0)) die_at(g_lex.filename,tok->line,tok->col,"unterminated literal %s|...",id);
-      size_t rlen=g_lex.pos-rstart;
-      tok->raw=xstrndup2(g_lex.src+rstart,rlen); tok->rawlen=rlen;
-      lexAdv(); /* closing | */
-      tok->kind=(strcmp(id,"asm")==0)?LT_ASM:LT_LITERAL;
-      return;
-    }
-    tok->kind=LT_IDENT; return;
-  }
-  if(isdigit(c)){
-    size_t start=g_lex.pos; while(isdigit(lexPeekAt(0))) lexAdv();
-    char *txt=xstrndup2(g_lex.src+start,g_lex.pos-start);
-    tok->text=txt; tok->num=strtoll(txt,NULL,10); tok->kind=LT_NUM; return;
-  }
-  /* multi-byte symbols */
-  if(c==0xC3&&lexPeekAt(1)==0x97){ lexAdv(); lexAdv(); tok->kind=LT_TIMES; return; }
-  if(c==0xE2&&lexPeekAt(1)==0x88&&lexPeekAt(2)==0x98){ lexAdv(); lexAdv(); lexAdv(); tok->kind=LT_COMP; return; }
-  lexAdv();
-  switch(c){
-   case '-': if(lexPeekAt(0)=='>'){ lexAdv(); tok->kind=LT_ARROW; } else tok->kind=LT_MINUS; return;
-   case '*': tok->kind=LT_TIMES; return;
-   case '+': tok->kind=LT_PLUS; return;
-   case '(': tok->kind=LT_LPAREN; return;
-   case ')': tok->kind=LT_RPAREN; return;
-   case '[': tok->kind=LT_LBRACK; return;
-   case ']': tok->kind=LT_RBRACK; return;
-   case '<': tok->kind=LT_LT; return;
-   case '>': tok->kind=LT_GT; return;
-   case ',': tok->kind=LT_COMMA; return;
-   case ';': tok->kind=LT_SEMI; return;
-   case ':': tok->kind=LT_COLON; return;
-   case '=': tok->kind=LT_EQ; return;
-   case '.': tok->kind=LT_DOT; return;
-   case '\\': tok->kind=LT_BACKSLASH; return;
-   case '@': tok->kind=LT_COMP; return;
-   case '%': tok->kind=LT_PERCENT; return;
-  }
-  die_at(g_lex.filename,tok->line,tok->col,"unexpected character '%c'",c);
-  tok->kind=LT_EOF; return;
-}
-static Token *tk(void){ return &g_lex.toks[0]; }
-static Token *tk2(void){ return &g_lex.toks[1]; }
-static Token *tk3(void){ return &g_lex.toks[2]; }
-static void advanceTok(void){ g_lex.toks[0]=g_lex.toks[1]; g_lex.toks[1]=g_lex.toks[2]; lexNext(&g_lex.toks[2]); }
-static void lexInit(const char *src,size_t len,const char *filename){
-  memset(&g_lex,0,sizeof g_lex); g_lex.src=src; g_lex.len=len; g_lex.line=1; g_lex.col=1; g_lex.filename=filename;
+static ScSave scSave(void){ ScSave s; s.pos=g_scPos; s.line=g_scLine; s.col=g_scCol; s.depth=g_depth; return s; }
+static void scRestore(ScSave s){ g_scPos=s.pos; g_scLine=s.line; g_scCol=s.col; g_depth=s.depth; }
+static const char **g_stops=NULL; static int g_nStops=0,g_capStops=0;
+static void scInit(const char *src,size_t len,const char *filename){
+  g_scSrc=src; g_scLen=len; g_scPos=0; g_scLine=1; g_scCol=1; g_depth=0; g_nStops=0;
   g_filename=filename;
-  lexNext(&g_lex.toks[0]); lexNext(&g_lex.toks[1]); lexNext(&g_lex.toks[2]);
 }
-static void skipNL(void){ while(tk()->kind==LT_NL) advanceTok(); }
-static const char *tokDescribe(Token *t,char *buf,size_t n){
-  switch(t->kind){
-   case LT_EOF: return "<eof>"; case LT_NL: return "<newline>";
-   case LT_IDENT: snprintf(buf,n,"'%s'",t->text?t->text:"?"); return buf;
-   case LT_NUM: snprintf(buf,n,"'%lld'",t->num); return buf;
-   case LT_LITERAL: snprintf(buf,n,"literal %s|...|",t->text); return buf;
-   case LT_ASM: return "asm|...|";
-   default: snprintf(buf,n,"token(kind=%d)",t->kind); return buf;
-  }
-}
-static void expectTok(int kind,const char *what){
-  if(tk()->kind!=kind){ char b[128]; die_at(g_lex.filename,tk()->line,tk()->col,"expected %s, found %s",what,tokDescribe(tk(),b,sizeof b)); }
-  advanceTok();
-}
-static int isKw(const char *s){ return tk()->kind==LT_IDENT&&strcmp(tk()->text,s)==0; }
-static int isLayerKw(Token *t){
-  if(t->kind!=LT_IDENT) return 0;
-  const char *kws[]={"theory","impl","elaborate","header","footer","main",NULL};
-  for(int i=0;kws[i];i++) if(strcmp(t->text,kws[i])==0) return 1;
+static int scCommentStart(void){
+  unsigned char c=scCur();
+  if(c=='-'&&scAt(1)=='-'&&scAt(2)!='>') return 1;
+  if(c==0xE2&&scAt(1)==0x8D&&scAt(2)==0x9D) return 1; /* APL diamond comment */
   return 0;
 }
-static char *expectIdent(const char *what){
-  if(tk()->kind!=LT_IDENT){ char b[128]; die_at(g_lex.filename,tk()->line,tk()->col,"expected %s, found %s",what,tokDescribe(tk(),b,sizeof b)); }
-  char *s=tk()->text; advanceTok(); return s;
+static void scSkipComment(void){ while(scCur()&&scCur()!='\n') scAdv(); }
+static void scSkipWsInner(int all){
+  for(;;){
+    unsigned char c=scCur();
+    if(c==' '||c=='\t'||c=='\r'){ scAdv(); continue; }
+    if(c=='\n'&&(all||g_depth>0)){ scAdv(); continue; }
+    if(scCommentStart()){ scSkipComment(); continue; }
+    break;
+  }
 }
-static void expectKw(const char *kw){ if(!isKw(kw)){ char b[128]; die_at(g_lex.filename,tk()->line,tk()->col,"expected '%s', found %s",kw,tokDescribe(tk(),b,sizeof b)); } advanceTok(); }
+static void scSkipWs(void){ scSkipWsInner(0); }     /* newline only inside brackets */
+static void scSkipWsAll(void){ scSkipWsInner(1); }  /* any whitespace            */
+static int scIsIdentByte(unsigned char c){ return isalnum(c)||c=='_'; }
+static int scIsIdentStart(unsigned char c){ return isalpha(c)||c=='_'; }
+static int scIsIdentChar(unsigned char c){ return isalnum(c)||c=='_'; }
+/* stop chunks: while parsing a mixfix hole, a chain must stop before
+   the literal chunk that follows the hole in the pattern. */
+static int scPushStop(const char *s){
+  if(!s||!*s) return 0;
+  PUSH(g_stops,g_nStops,g_capStops,s);
+  return 1;
+}
+static void scPopStop(void){ if(g_nStops>0) g_nStops--; }
+static int scMatchChunkAt(const char *chunk){
+  size_t len=strlen(chunk);
+  for(size_t i=0;i<len;i++) if(scAt(i)!=(unsigned char)chunk[i]) return 0;
+  /* a chunk ending in an identifier char must not be glued to another
+     identifier char (that would be one longer name) */
+  if(len>0&&scIsIdentByte((unsigned char)chunk[len-1])&&scIsIdentByte(scAt(len))) return 0;
+  return 1;
+}
+static int scAtStop(void){
+  for(int i=0;i<g_nStops;i++) if(scMatchChunkAt(g_stops[i])) return 1;
+  return 0;
+}
+static const char *scDescribe(void){
+  static char buf[96];
+  unsigned char c=scCur();
+  if(!c) return "<eof>";
+  if(c=='\n') return "<newline>";
+  if(scIsIdentStart(c)){
+    ScSave s=scSave(); size_t st=g_scPos;
+    while(scIsIdentChar(scCur())) scAdv();
+    char *t=xstrndup2(g_scSrc+st,g_scPos-st);
+    snprintf(buf,sizeof buf,"'%s'",t); scRestore(s); return buf;
+  }
+  if(isdigit(c)){
+    ScSave s=scSave(); size_t st=g_scPos; while(isdigit(scCur())) scAdv();
+    char *t=xstrndup2(g_scSrc+st,g_scPos-st);
+    snprintf(buf,sizeof buf,"'%s'",t); scRestore(s); return buf;
+  }
+  snprintf(buf,sizeof buf,"'%c'",c); return buf;
+}
+static int scEatChar(char c){ if(scCur()==(unsigned char)c){ scAdv(); return 1; } return 0; }
+static void scExpectChar(char c,const char *what){
+  if(!scEatChar(c)) DIE(g_scLine,g_scCol,"expected %s, found %s",what,scDescribe());
+}
+static char *scReadIdentRun(void){
+  size_t st=g_scPos;
+  for(;;){
+    unsigned char c=scCur();
+    if(scIsIdentChar(c)){ scAdv(); continue; }
+    if(c=='-'&&scIsIdentChar(scAt(1))){ scAdv(); continue; }
+    break;
+  }
+  return xstrndup2(g_scSrc+st,g_scPos-st);
+}
+static char *scReadIdentEx(const char *what){
+  if(!scIsIdentStart(scCur())) DIE(g_scLine,g_scCol,"expected %s, found %s",what,scDescribe());
+  return scReadIdentRun();
+}
+static int scIdentAhead(const char *kw){
+  ScSave s=scSave(); char *r=scReadIdentRun(); int eq=(strcmp(r,kw)==0); scRestore(s); return eq;
+}
+static const char *scLayerKwList[]={"theory","impl","elaborate","header","footer","main",NULL};
+static int scLayerKwAhead(void){
+  for(int i=0;scLayerKwList[i];i++) if(scIdentAhead(scLayerKwList[i])) return 1;
+  return 0;
+}
+static int scReservedName(const char *r){
+  const char *rsv[]={"theory","impl","elaborate","header","footer","main","is","for","of","type",NULL};
+  for(int i=0;rsv[i];i++) if(strcmp(r,rsv[i])==0) return 1;
+  return 0;
+}
+static long long scReadNum(void){
+  size_t st=g_scPos; while(isdigit(scCur())) scAdv();
+  char *t=xstrndup2(g_scSrc+st,g_scPos-st);
+  return strtoll(t,NULL,10);
+}
+static int scArrowAhead(void){ return scCur()=='-'&&scAt(1)=='>'; }
+static int scEatArrow(void){ if(!scArrowAhead()) return 0; scAdv(); scAdv(); return 1; }
+static int scTimesAhead(void){ return scCur()=='*'||(scCur()==0xC3&&scAt(1)==0x97); }
+static int scEatTimes(void){
+  if(scCur()=='*'){ scAdv(); return 1; }
+  if(scCur()==0xC3&&scAt(1)==0x97){ scAdv(); scAdv(); return 1; }
+  return 0;
+}
+static int scCompAhead(void){ return scCur()=='@'||(scCur()==0xE2&&scAt(1)==0x88&&scAt(2)==0x98); }
+static void scEatComp(void){ if(scCur()=='@') scAdv(); else { scAdv(); scAdv(); scAdv(); } }
+/* symbol characters that may start (or form) a plain symbol name */
+static int scIsSymChar(unsigned char c){
+  if(!c||isspace(c)) return 0;
+  if(isalnum(c)||c=='_') return 0;
+  switch(c){
+   case '(': case ')': case '<': case '>': case '[': case ']':
+   case ',': case ';': case '|': case ':': case '=': return 0;
+  }
+  return 1;
+}
+static int scFactorStart(void){
+  unsigned char c=scCur();
+  if(!c) return 0;
+  if(c=='('||c=='<'||c=='[') return 1;
+  if(scIsIdentStart(c)){
+    ScSave s=scSave(); char *r=scReadIdentRun(); int rsv=scReservedName(r); scRestore(s);
+    return !rsv;
+  }
+  if(scIsSymChar(c)) return 1;
+  return 0;
+}
 
-/* ----------------------------------------------------------------- parser */
-static int g_depth=0;
-static TypeAST *parseType(void);
-static Expr *parseExpr(void);
-static NatAST *parseNat(void);
-static TypeAST *parseTypeAtom(void);
-
-static NatAST *parseNatAtom(void){
-  if(tk()->kind==LT_NUM){ NatAST *n=mkNatAST(NKAST_LIT); n->lit=tk()->num; advanceTok(); return n; }
-  if(tk()->kind==LT_PERCENT){ advanceTok(); char *id=expectIdent("size variable after '%'"); NatAST *n=mkNatAST(NKAST_VAR); size_t l=strlen(id); char *nm=xmalloc(l+2); nm[0]='%'; strcpy(nm+1,id); n->name=nm; return n; }
-  if(tk()->kind==LT_IDENT){ NatAST *n=mkNatAST(NKAST_VAR); n->name=tk()->text; advanceTok(); return n; }
-  if(tk()->kind==LT_LPAREN){ advanceTok(); skipNL(); NatAST *n=parseNat(); skipNL(); expectTok(LT_RPAREN,"')' in size"); return n; }
-  char b[128]; die_at(g_lex.filename,tk()->line,tk()->col,"expected size expression, found %s",tokDescribe(tk(),b,sizeof b)); return NULL;
-}
-static NatAST *parseNatMul(void){
-  NatAST *l=parseNatAtom();
-  while(tk()->kind==LT_TIMES){ advanceTok(); NatAST *r=parseNatAtom(); NatAST *n=mkNatAST(NKAST_MUL); n->a=l; n->b=r; l=n; }
-  return l;
-}
-static NatAST *parseNat(void){
-  NatAST *l=parseNatMul();
-  while(tk()->kind==LT_PLUS){ advanceTok(); NatAST *r=parseNatMul(); NatAST *n=mkNatAST(NKAST_ADD); n->a=l; n->b=r; l=n; }
-  return l;
-}
-static char *parseTagName(void){
-  if(tk()->kind==LT_IDENT){ char *s=tk()->text; advanceTok(); return s; }
-  if(tk()->kind==LT_NUM){ char *s=tk()->text; advanceTok(); return s; }
-  char b[128]; die_at(g_lex.filename,tk()->line,tk()->col,"expected tag name, found %s",tokDescribe(tk(),b,sizeof b)); return NULL;
-}
-static int piAhead(void){ return tk()->kind==LT_LPAREN&&tk2()->kind==LT_IDENT&&tk3()->kind==LT_COLON; }
-static TypeAST *parseTypeAtom(void){
-  Token tw_ = *tk(); Token *t = &tw_;
-  if(t->kind==LT_NUM){
-    advanceTok();
-    if(t->num==1) return mkTAST(TA_UNIT);
-    if(t->num==0) return mkTAST(TA_EMPTY);
-    die_at(g_lex.filename,t->line,t->col,"expected type, found number %lld (only 0 and 1 are types)",t->num);
+/* ---------------------------------------------------------- mixfix names */
+typedef struct { char *pat; char **chunks; int nchunks; int nholes; int litlen; } MixPat;
+static MixPat *g_mixPats=NULL; static int g_nMixPats=0,g_capMixPats=0;
+static void scSplitPattern(const char *pat,MixPat *mp){
+  size_t len=strlen(pat);
+  mp->chunks=xmalloc((len+2)*sizeof(char*)); mp->nchunks=0; mp->nholes=0; mp->litlen=0;
+  size_t i=0,cs=0;
+  for(;;){
+    while(i<len){
+      if(pat[i]=='_'){
+        size_t j=i; while(j<len&&pat[j]=='_') j++;
+        int prevIdent=(i>0)&&(isalnum((unsigned char)pat[i-1])||pat[i-1]=='_');
+        int nextIdent=(j<len)&&isalnum((unsigned char)pat[j]);
+        if(prevIdent&&nextIdent){ i=j; continue; } /* underscore inside a plain name */
+        break;                                       /* a hole starts at i */
+      }
+      i++;
+    }
+    mp->chunks[mp->nchunks++]=xstrndup2(pat+cs,i-cs);
+    mp->litlen+=(int)(i-cs);
+    if(i>=len) break;
+    while(i<len&&pat[i]=='_') i++;                   /* skip the hole run */
+    mp->nholes++;
+    cs=i;
   }
-  if(t->kind==LT_LPAREN){ advanceTok(); skipNL(); g_depth++; TypeAST *inner=parseType(); skipNL(); g_depth--; expectTok(LT_RPAREN,"')'"); return inner; }
-  if(t->kind==LT_PERCENT){ advanceTok(); char *id=expectIdent("'t' after '%'"); if(strcmp(id,"t")!=0) die_at(g_lex.filename,t->line,t->col,"expected %%t"); return mkTAST(TA_HOLE); }
-  if(t->kind==LT_IDENT){
-    char *id=t->text;
-    if(strcmp(id,"bits")==0&&tk2()->kind==LT_LBRACK){ advanceTok(); advanceTok(); skipNL(); TypeAST *r=mkTAST(TA_BITS); r->nat=parseNat(); skipNL(); expectTok(LT_RBRACK,"']' after bits size"); return r; }
-    if(strcmp(id,"inlet")==0&&tk2()->kind==LT_LBRACK){ advanceTok(); advanceTok(); skipNL(); TypeAST *r=mkTAST(TA_INLET); r->tag=parseTagName(); skipNL(); expectTok(LT_RBRACK,"']'"); return r; }
-    if(strcmp(id,"outlet")==0&&tk2()->kind==LT_LBRACK){ advanceTok(); advanceTok(); skipNL(); TypeAST *r=mkTAST(TA_OUTLET); r->tag=parseTagName(); skipNL(); expectTok(LT_RBRACK,"']'"); return r; }
-    if(strcmp(id,"Path")==0){ advanceTok(); TypeAST *r=mkTAST(TA_PATH); r->a=parseTypeAtom(); return r; }
-    advanceTok();
-    if(strcmp(id,"I")==0) return mkTAST(TA_INTERVAL);
-    TypeAST *r=mkTAST(TA_VAR); r->name=id; return r;
+}
+static void scRegisterPattern(const char *pat){
+  for(int i=0;i<g_nMixPats;i++) if(strcmp(g_mixPats[i].pat,pat)==0) return;
+  MixPat mp; memset(&mp,0,sizeof mp); mp.pat=xstrdup(pat);
+  scSplitPattern(pat,&mp);
+  if(mp.nholes==0) return; /* plain name: parsed directly, no matching needed */
+  int hasChunk=0;
+  for(int i=0;i<mp.nchunks;i++) if(mp.chunks[i][0]) hasChunk=1;
+  if(!hasChunk) DIE(g_scLine,g_scCol,"mixfix pattern '%s' needs at least one literal chunk",pat);
+  /* keep descending literal length: the most specific patterns match first */
+  int at=g_nMixPats;
+  while(at>0&&g_mixPats[at-1].litlen<mp.litlen) at--;
+  if(g_nMixPats>=g_capMixPats){
+    g_capMixPats=g_capMixPats?g_capMixPats*2:16;
+    g_mixPats=xrealloc(g_mixPats,g_capMixPats*sizeof(MixPat));
   }
-  char b[128]; die_at(g_lex.filename,t->line,t->col,"expected type, found %s",tokDescribe(t,b,sizeof b)); return NULL;
+  memmove(&g_mixPats[at+1],&g_mixPats[at],(size_t)(g_nMixPats-at)*sizeof(MixPat));
+  g_mixPats[at]=mp; g_nMixPats++;
 }
-static TypeAST *parseTypeProd(void){
-  TypeAST *l=parseTypeAtom();
-  if(tk()->kind==LT_TIMES){ advanceTok(); skipNL(); TypeAST *r=parseTypeProd(); TypeAST *n=mkTAST(TA_PROD); n->a=l; n->b=r; return n; }
-  return l;
-}
-static TypeAST *parseTypeSum(void){
-  TypeAST *l=parseTypeProd();
-  while(tk()->kind==LT_PLUS){ advanceTok(); skipNL(); TypeAST *r=parseTypeProd(); TypeAST *n=mkTAST(TA_SUM); n->a=l; n->b=r; l=n; }
-  return l;
-}
-static TypeAST *parsePiOrType(void){
-  if(isKw("forall")){
-    advanceTok(); char *nm=expectIdent("binder name after 'forall'"); expectTok(LT_COLON,"':'");
-    TypeAST *r=mkTAST(TA_PI); r->binderName=nm;
-    if(isKw("nat")&&(tk2()->kind==LT_DOT||tk2()->kind==LT_ARROW||tk2()->kind==LT_RPAREN)){ advanceTok(); r->binderSort=1; }
-    else if(isKw("tag")&&(tk2()->kind==LT_DOT||tk2()->kind==LT_ARROW||tk2()->kind==LT_RPAREN)){ advanceTok(); r->binderSort=2; }
-    else if(isKw("I")&&(tk2()->kind==LT_DOT||tk2()->kind==LT_ARROW)){ advanceTok(); r->binderSort=3; }
-    else r->binderTy=parseType();
-    if(tk()->kind==LT_DOT||tk()->kind==LT_ARROW) advanceTok(); else expectTok(LT_DOT,"'.' or '->' after forall binder");
-    r->b=parseType();
-    return r;
+static void scConsumeChunk(const char *chunk){ size_t l=strlen(chunk); for(size_t i=0;i<l;i++) scAdv(); }
+/* Try a prefix/wrapped mixfix pattern (first element is a chunk) at the
+   cursor.  On success returns the SA_MIXFIX node; on failure NULL with
+   the cursor restored. */
+static Expr *scTryMixfixPrefix(MixPat *mp){
+  int line=g_scLine,col=g_scCol;
+  ScSave sv=scSave();
+  if(!scMatchChunkAt(mp->chunks[0])){ scRestore(sv); return NULL; }
+  scConsumeChunk(mp->chunks[0]);
+  Expr **args=NULL; int na=0,cap=0;
+  for(int h=0;h<mp->nholes;h++){
+    int pushed=scPushStop(mp->chunks[h+1]);
+    Expr *a=parseChain();
+    if(pushed) scPopStop();
+    PUSH(args,na,cap,a);
+    const char *nc=mp->chunks[h+1];
+    if(nc[0]){
+      scSkipWs();
+      if(!scMatchChunkAt(nc)){ scRestore(sv); return NULL; }
+      scConsumeChunk(nc);
+    }
   }
-  if(piAhead()){
-    advanceTok(); /* ( */
-    char *nm=expectIdent("binder name"); expectTok(LT_COLON,"':'");
-    TypeAST *r=mkTAST(TA_PI); r->binderName=nm;
-    if((isKw("nat")||isKw("tag"))&&tk2()->kind==LT_RPAREN){ r->binderSort=isKw("nat")?1:2; advanceTok(); }
-    else if(isKw("I")&&tk2()->kind==LT_RPAREN){ advanceTok(); r->binderSort=3; }
-    else r->binderTy=parseType();
-    skipNL(); expectTok(LT_RPAREN,"')' after binder"); skipNL(); expectTok(LT_ARROW,"'->' after pi binder");
-    r->b=parseType();
-    return r;
-  }
-  TypeAST *l=parseTypeSum();
-  if(tk()->kind==LT_ARROW){ advanceTok(); skipNL(); TypeAST *r=parsePiOrType(); TypeAST *n=mkTAST(TA_ARROW); n->a=l; n->b=r; return n; }
-  return l;
+  return mkMixE(mp->pat,args,na,line,col);
 }
-static TypeAST *parseType(void){ return parsePiOrType(); }
-
-static int factorStart(void){
-  int k=tk()->kind;
-  if(k==LT_LITERAL||k==LT_ASM||k==LT_LPAREN||k==LT_LT||k==LT_LBRACK) return 1;
-  if(k==LT_IDENT){
-    const char *rsv[]={"theory","impl","elaborate","header","footer","main","is","for","of","type",NULL};
-    for(int i=0;rsv[i];i++) if(strcmp(tk()->text,rsv[i])==0) return 0;
+/* Try to extend the chain `left` by an infix/postfix mixfix pattern
+   (first element is a hole).  The cursor is just past skipped
+   whitespace.  On success *out is the combined node and *restChain
+   tells whether the pattern ends in a hole (its last hole's chain has
+   consumed the rest of the current chain). */
+static int scTryMixfixInfix(Expr *left,Expr **out,int *restChain){
+  for(int pi=0;pi<g_nMixPats;pi++){
+    MixPat *mp=&g_mixPats[pi];
+    if(mp->chunks[0][0]) continue;
+    ScSave sv=scSave();
+    const char *nc=mp->chunks[1];
+    if(nc[0]){
+      if(!scMatchChunkAt(nc)){ scRestore(sv); continue; }
+      scConsumeChunk(nc);
+    }
+    Expr **args=NULL; int na=0,cap=0;
+    PUSH(args,na,cap,left); /* first hole = the chain so far */
+    int ok=1;
+    for(int h=1;h<mp->nholes;h++){
+      int pushed=scPushStop(mp->chunks[h+1]);
+      Expr *a=parseChain();
+      if(pushed) scPopStop();
+      PUSH(args,na,cap,a);
+      const char *nxt=mp->chunks[h+1];
+      if(nxt[0]){
+        scSkipWs();
+        if(!scMatchChunkAt(nxt)){ ok=0; break; }
+        scConsumeChunk(nxt);
+      }
+    }
+    if(!ok){ scRestore(sv); continue; }
+    *out=mkMixE(mp->pat,args,na,left->line,left->col);
+    *restChain=(mp->chunks[mp->nchunks-1][0]==0);
     return 1;
   }
   return 0;
 }
-static Expr *parseFactor(void){
-  Token tw_ = *tk(); Token *t = &tw_; int line=t->line,col=t->col;
-  if(t->kind==LT_LITERAL){ advanceTok(); Expr *e=mkExpr(SA_LIT,line,col); e->tag=t->text; e->raw=t->raw; e->rawlen=t->rawlen; return e; }
-  if(t->kind==LT_ASM){ advanceTok(); Expr *e=mkExpr(SA_ASM,line,col); e->asmText=t->raw; return e; }
-  if(t->kind==LT_IDENT){ advanceTok(); return mkNameE(t->text,line,col); }
-  if(t->kind==LT_LPAREN){
-    advanceTok(); skipNL(); g_depth++; Expr *e=parseExpr(); skipNL(); g_depth--; expectTok(LT_RPAREN,"')'"); return e;
+
+/* ------------------------------------------------------------- nat sizes */
+static NatAST *parseNat(void);
+static NatAST *parseNatAtom(void){
+  scSkipWs();
+  unsigned char c=scCur();
+  if(isdigit(c)){ NatAST *n=mkNatAST(NKAST_LIT); n->lit=scReadNum(); return n; }
+  if(c=='%'){
+    scAdv(); scSkipWs();
+    char *id=scReadIdentEx("size variable after '%'");
+    NatAST *n=mkNatAST(NKAST_VAR);
+    size_t l=strlen(id); char *nm=xmalloc(l+2); nm[0]='%'; strcpy(nm+1,id); n->name=nm;
+    return n;
   }
-  if(t->kind==LT_LT){
-    advanceTok(); skipNL(); g_depth++; Expr *a=parseExpr(); skipNL(); expectTok(LT_COMMA,"',' in <...>"); skipNL(); Expr *b=parseExpr(); skipNL(); g_depth--; expectTok(LT_GT,"'>'"); return mkBinE(SA_PAIR,a,b,line,col);
+  if(scIsIdentStart(c)){ NatAST *n=mkNatAST(NKAST_VAR); n->name=scReadIdentRun(); return n; }
+  if(c=='('){
+    scAdv(); g_depth++; scSkipWs();
+    NatAST *n=parseNat(); scSkipWs(); g_depth--;
+    scExpectChar(')',"')' in size");
+    return n;
   }
-  if(t->kind==LT_LBRACK){
-    advanceTok(); skipNL(); g_depth++; Expr *a=parseExpr(); skipNL(); expectTok(LT_COMMA,"',' in [...]"); skipNL(); Expr *b=parseExpr(); skipNL(); g_depth--; expectTok(LT_RBRACK,"']'"); return mkBinE(SA_CASE,a,b,line,col);
-  }
-  { char b[128]; die_at(g_lex.filename,line,col,"expected expression, found %s",tokDescribe(t,b,sizeof b)); return NULL; }
+  DIE(g_scLine,g_scCol,"expected size expression, found %s",scDescribe());
+  return NULL;
 }
-static Expr *parseApp(void){
-  if(g_depth>0) skipNL();
-  Expr *first=parseFactor();
-  Expr *rest=NULL;
-  /* collect juxtaposed factors, build right-associative application */
-  Expr **factors=NULL; int n=0,cap=0;
-  PUSH(factors,n,cap,first);
+static NatAST *parseNatMul(void){
+  NatAST *l=parseNatAtom();
   for(;;){
-    if(tk()->kind==LT_COMP) break;
-    if(tk()->kind==LT_NL&&g_depth==0) break;
-    if(g_depth>0&&tk()->kind==LT_NL){ /* inside brackets: lookahead past NL */
-      int saveLine=g_lex.line; (void)saveLine;
-      /* peek by consuming NLs (inside delimiters newlines are whitespace) */
-      skipNL();
-    }
-    if(!factorStart()) break;
-    PUSH(factors,n,cap,parseFactor());
+    scSkipWs();
+    if(!scTimesAhead()) break;
+    scEatTimes(); scSkipWs();
+    NatAST *r=parseNatAtom();
+    NatAST *n=mkNatAST(NKAST_MUL); n->a=l; n->b=r; l=n;
   }
-  rest=factors[n-1];
-  for(int i=n-2;i>=0;i--) rest=mkBinE(SA_COMP,factors[i],rest,factors[i]->line,factors[i]->col);
-  return rest;
-}
-static Expr *parseComp(void){
-  Expr *l=parseApp();
-  while(tk()->kind==LT_COMP){ Token tw_ = *tk(); Token *t = &tw_; advanceTok(); skipNL(); Expr *r=parseApp(); l=mkBinE(SA_COMP,l,r,t->line,t->col); }
   return l;
 }
-static Expr *parseExpr(void){ return parseComp(); }
+static NatAST *parseNat(void){
+  NatAST *l=parseNatMul();
+  for(;;){
+    scSkipWs();
+    if(scCur()!='+') break;
+    scAdv(); scSkipWs();
+    NatAST *r=parseNatMul();
+    NatAST *n=mkNatAST(NKAST_ADD); n->a=l; n->b=r; l=n;
+  }
+  return l;
+}
 
+/* ------------------------------------------------------------------ types */
+static char *parseTagName(void){
+  unsigned char c=scCur();
+  if(scIsIdentStart(c)) return scReadIdentRun();
+  if(isdigit(c)){ size_t st=g_scPos; while(isdigit(scCur())) scAdv(); return xstrndup2(g_scSrc+st,g_scPos-st); }
+  DIE(g_scLine,g_scCol,"expected tag name, found %s",scDescribe());
+  return NULL;
+}
+static TypeAST *parseTypeAtom(void){
+  scSkipWs();
+  int line=g_scLine,col=g_scCol;
+  unsigned char c=scCur();
+  if(isdigit(c)){
+    long long v=scReadNum();
+    if(v==1) return mkTAST(TA_UNIT);
+    if(v==0) return mkTAST(TA_EMPTY);
+    DIE(line,col,"expected type, found number %lld (only 0 and 1 are types)",v);
+  }
+  if(c=='('){
+    scAdv(); g_depth++; scSkipWs();
+    TypeAST *in=parseType(); scSkipWs(); g_depth--;
+    scExpectChar(')',"')'");
+    return in;
+  }
+  if(c=='%'){
+    scAdv(); scSkipWs();
+    char *id=scReadIdentEx("'t' after '%'");
+    if(strcmp(id,"t")!=0) DIE(line,col,"expected %%t");
+    return mkTAST(TA_HOLE);
+  }
+  if(scIsIdentStart(c)){
+    char *id=scReadIdentRun();
+    if(strcmp(id,"bits")==0||strcmp(id,"inlet")==0||strcmp(id,"outlet")==0){
+      ScSave sv=scSave(); scSkipWs();
+      if(scCur()=='['){
+        scAdv(); g_depth++; scSkipWs();
+        TypeAST *r=NULL;
+        if(strcmp(id,"bits")==0){ r=mkTAST(TA_BITS); r->nat=parseNat(); }
+        else { r=mkTAST(id[0]=='i'?TA_INLET:TA_OUTLET); r->tag=parseTagName(); }
+        scSkipWs(); g_depth--;
+        scExpectChar(']',"']' after bits size");
+        return r;
+      }
+      scRestore(sv);
+    }
+    if(strcmp(id,"Path")==0){ TypeAST *r=mkTAST(TA_PATH); r->a=parseTypeAtom(); return r; }
+    if(strcmp(id,"I")==0) return mkTAST(TA_INTERVAL);
+    TypeAST *r=mkTAST(TA_VAR); r->name=id; return r;
+  }
+  DIE(line,col,"expected type, found %s",scDescribe());
+  return NULL;
+}
+static TypeAST *parseTypeProd(void){
+  TypeAST *l=parseTypeAtom();
+  scSkipWs();
+  if(scTimesAhead()){
+    scEatTimes(); scSkipWs();
+    TypeAST *r=parseTypeProd();
+    TypeAST *n=mkTAST(TA_PROD); n->a=l; n->b=r; return n;
+  }
+  return l;
+}
+static TypeAST *parseTypeSum(void){
+  TypeAST *l=parseTypeProd();
+  for(;;){
+    scSkipWs();
+    if(scCur()!='+') break;
+    scAdv(); scSkipWs();
+    TypeAST *r=parseTypeProd();
+    TypeAST *n=mkTAST(TA_SUM); n->a=l; n->b=r; l=n;
+  }
+  return l;
+}
+static int scPiBinderAhead(void){
+  ScSave s=scSave(); scSkipWs();
+  int ok=0;
+  if(scCur()=='('){
+    scAdv(); scSkipWs();
+    if(scIsIdentStart(scCur())){ (void)scReadIdentRun(); scSkipWs(); ok=(scCur()==':'); }
+  }
+  scRestore(s);
+  return ok;
+}
+/* after ':' of a binder: sorts 'nat'/'tag' (forall) resp. 'nat'/'tag'/'I'
+   (pi) are recognised by what follows them; returns the sort or 0. */
+static int scBinderSort(int allowRParen,int allowDot){
+  const char *kws[3]={"nat","tag","I"};
+  for(int i=0;i<3;i++){
+    if(!scIdentAhead(kws[i])) continue;
+    ScSave sv=scSave(); (void)scReadIdentRun(); scSkipWs();
+    int ok=(allowRParen&&scCur()==')')||(allowDot&&(scCur()=='.'||scArrowAhead()));
+    if(ok){ return i==0?1:(i==1?2:3); }
+    scRestore(sv);
+  }
+  return 0;
+}
+static TypeAST *parsePiOrType(void){
+  scSkipWs();
+  if(scIdentAhead("forall")){
+    (void)scReadIdentRun(); scSkipWs();
+    char *nm=scReadIdentEx("binder name after 'forall'");
+    scSkipWs(); scExpectChar(':',"':'"); scSkipWs();
+    TypeAST *r=mkTAST(TA_PI); r->binderName=nm;
+    r->binderSort=scBinderSort(0,1);
+    if(!r->binderSort) r->binderTy=parseType();
+    scSkipWs();
+    if(scCur()=='.') scAdv();
+    else if(!scEatArrow()) DIE(g_scLine,g_scCol,"expected '.' or '->' after forall binder");
+    r->b=parseType();
+    return r;
+  }
+  if(scPiBinderAhead()){
+    scSkipWs(); scExpectChar('(',"'('"); g_depth++; scSkipWs();
+    char *nm=scReadIdentEx("binder name");
+    scSkipWs(); scExpectChar(':',"':'"); scSkipWs();
+    TypeAST *r=mkTAST(TA_PI); r->binderName=nm;
+    r->binderSort=scBinderSort(1,0);
+    if(!r->binderSort) r->binderTy=parseType();
+    scSkipWs(); g_depth--;
+    scExpectChar(')',"')' after binder"); scSkipWs();
+    if(!scEatArrow()) DIE(g_scLine,g_scCol,"expected '->' after pi binder");
+    scSkipWs();
+    r->b=parseType();
+    return r;
+  }
+  TypeAST *l=parseTypeSum();
+  scSkipWs();
+  if(scArrowAhead()){
+    scEatArrow(); scSkipWs();
+    TypeAST *r=parsePiOrType();
+    TypeAST *n=mkTAST(TA_ARROW); n->a=l; n->b=r; return n;
+  }
+  return l;
+}
+static TypeAST *parseType(void){ return parsePiOrType(); }
+
+/* ------------------------------------------------------------------ terms */
+static Expr *parseFactor(void){
+  scSkipWs();
+  int line=g_scLine,col=g_scCol;
+  unsigned char c=scCur();
+  if(c=='('){
+    scAdv();
+    int savedStops=g_nStops; g_nStops=0;
+    g_depth++; scSkipWs();
+    Expr *e=parseChain(); scSkipWs(); g_depth--;
+    g_nStops=savedStops;
+    scExpectChar(')',"')'");
+    return e;
+  }
+  if(c=='<'){
+    scAdv();
+    int savedStops=g_nStops; g_nStops=0;
+    g_depth++; scSkipWs();
+    Expr *a=parseChain(); scSkipWs();
+    scExpectChar(',',"',' in <...>"); scSkipWs();
+    Expr *b=parseChain(); scSkipWs(); g_depth--;
+    g_nStops=savedStops;
+    scExpectChar('>',"'>' in <...>");
+    return mkBinE(SA_PAIR,a,b,line,col);
+  }
+  if(c=='['){
+    /* case form [f, g]; without a comma this may be a mixfix pattern
+       such as [_]: soft-fail back to the pattern matcher below. */
+    ScSave sv=scSave();
+    int savedStops=g_nStops;
+    scAdv(); g_nStops=0; g_depth++; scSkipWs();
+    Expr *a=parseChain(); scSkipWs();
+    if(scCur()==','){
+      scAdv(); scSkipWs();
+      Expr *b=parseChain(); scSkipWs(); g_depth--;
+      g_nStops=savedStops;
+      scExpectChar(']',"']' in [...]");
+      return mkBinE(SA_CASE,a,b,line,col);
+    }
+    g_nStops=savedStops;
+    scRestore(sv);
+  }
+  /* literal TAG|raw|; asm|...| is an asm block */
+  if(scIsIdentStart(c)){
+    ScSave sv=scSave();
+    char *id=scReadIdentRun();
+    if(scCur()=='|'){
+      scAdv();
+      size_t st=g_scPos;
+      while(scCur()&&scCur()!='|') scAdv();
+      if(!scCur()) DIE(line,col,"unterminated literal %s|...",id);
+      char *raw=xstrndup2(g_scSrc+st,g_scPos-st);
+      scAdv(); /* closing | */
+      if(strcmp(id,"asm")==0){ Expr *e=mkExpr(SA_ASM,line,col); e->asmText=raw; return e; }
+      Expr *e=mkExpr(SA_LIT,line,col); e->tag=id; e->raw=raw; e->rawlen=strlen(raw); return e;
+    }
+    scRestore(sv);
+  }
+  /* mixfix prefix/wrapped forms: [_], #myfn_, if_ ... */
+  for(int i=0;i<g_nMixPats;i++){
+    MixPat *mp=&g_mixPats[i];
+    if(!mp->chunks[0][0]) continue;
+    Expr *m=scTryMixfixPrefix(mp);
+    if(m) return m;
+  }
+  /* plain names: identifier run or symbol run */
+  if(scIsIdentStart(scCur())){
+    char *id=scReadIdentRun();
+    return mkNameE(id,line,col);
+  }
+  if(scIsSymChar(scCur())){
+    size_t st=g_scPos;
+    for(;;){
+      unsigned char ch=scCur();
+      if(!scIsSymChar(ch)) break;
+      if(ch=='-'&&scAt(1)=='-'&&scAt(2)!='>') break; /* a comment starts */
+      scAdv();
+    }
+    char *id=xstrndup2(g_scSrc+st,g_scPos-st);
+    return mkNameE(id,line,col);
+  }
+  DIE(line,col,"expected expression, found %s",scDescribe());
+  return NULL;
+}
+static Expr *parseChain(void){
+  Expr *left=parseFactor();
+  for(;;){
+    ScSave sv=scSave();
+    scSkipWs();
+    unsigned char c=scCur();
+    if(!c) break;
+    if(g_depth==0&&c=='\n') break;                 /* newline ends the chain */
+    if(c==')'||c==','||c=='>'||c==']'||c==';') break;
+    if(scAtStop()) break;                           /* next chunk belongs to an outer mixfix hole */
+    if(scCompAhead()){
+      int line=g_scLine,col=g_scCol;
+      scEatComp(); scSkipWsAll();
+      Expr *r=parseChain();
+      return mkBinE(SA_COMP,left,r,line,col);
+    }
+    {
+      Expr *m=NULL; int rest=0;
+      if(scTryMixfixInfix(left,&m,&rest)){
+        if(rest) return m;                          /* last hole consumed the rest */
+        left=m; continue;
+      }
+      scRestore(sv); scSkipWs();
+    }
+    if(!scFactorStart()) break;
+    {
+      Expr *r=parseChain();                          /* juxtaposition = composition */
+      return mkBinE(SA_COMP,left,r,left->line,left->col);
+    }
+  }
+  return left;
+}
+static Expr *parseExpr(void){ return parseChain(); }
+
+/* -------------------------------------------------------------- definitions */
 static void defTerminator(void){
-  if(tk()->kind==LT_SEMI){ advanceTok(); return; }
-  if(tk()->kind==LT_NL){ advanceTok(); return; }
-  if(tk()->kind==LT_EOF) return;
-  if(isLayerKw(tk())) return;
-  { char b[128]; die_at(g_lex.filename,tk()->line,tk()->col,"expected ';' or newline after definition, found %s",tokDescribe(tk(),b,sizeof b)); }
+  /* inline whitespace only: a newline ends the definition */
+  for(;;){
+    unsigned char c=scCur();
+    if(c==' '||c=='\t'||c=='\r'){ scAdv(); continue; }
+    if(scCommentStart()){ scSkipComment(); continue; }
+    break;
+  }
+  if(scCur()==';'){ scAdv(); return; }
+  if(scCur()=='\n'){ scAdv(); return; }
+  if(!scCur()) return;
+  if(scLayerKwAhead()) return;
+  DIE(g_scLine,g_scCol,"expected ';' or newline after definition, found %s",scDescribe());
+}
+/* A declaration name is a mixfix pattern: a maximal run of non-space,
+   non-':' characters (holes are the '_' runs inside it). */
+static char *scReadDeclPattern(void){
+  size_t st=g_scPos;
+  for(;;){
+    unsigned char c=scCur();
+    if(!c||c==' '||c=='\t'||c=='\r'||c=='\n'||c==':') break;
+    scAdv();
+  }
+  if(g_scPos==st) DIE(g_scLine,g_scCol,"expected definition name, found %s",scDescribe());
+  return xstrndup2(g_scSrc+st,g_scPos-st);
 }
 static void parseDefsInto(RawDef **defs,int *n,int *cap,int isElab){
   (void)isElab;
   for(;;){
-    while(tk()->kind==LT_NL||tk()->kind==LT_SEMI) advanceTok();
-    if(tk()->kind==LT_EOF||isLayerKw(tk())) break;
-    if(isKw("type")){
-      Token tw_ = *tk(); Token *t = &tw_; advanceTok();
-      char *nm=expectIdent("type name after 'type'");
-      skipNL(); expectTok(LT_EQ,"'=' in type definition"); skipNL();
+    scSkipWsAll();
+    while(scCur()==';'){ scAdv(); scSkipWsAll(); }
+    if(!scCur()||scLayerKwAhead()) break;
+    int line=g_scLine,col=g_scCol;
+    if(scIdentAhead("type")){
+      (void)scReadIdentRun(); scSkipWsAll();
+      char *nm=scReadIdentEx("type name after 'type'");
+      scSkipWsAll(); scExpectChar('=',"'=' in type definition"); scSkipWsAll();
       TypeAST *ty=parseType();
-      TypeAlias al; al.name=nm; al.type=ty; al.line=t->line; al.col=t->col;
+      TypeAlias al; al.name=nm; al.type=ty; al.line=line; al.col=col;
       PUSH(g_aliases,g_nAliases,g_capAliases,al);
       defTerminator();
       continue;
     }
-    Token tw_ = *tk(); Token *t = &tw_;
-    char *nm=expectIdent("definition name");
-    skipNL(); expectTok(LT_COLON,"':' after definition name"); skipNL();
-    TypeAST *ty=parseType(); skipNL();
+    char *nm=scReadDeclPattern();
+    scRegisterPattern(nm);
+    scSkipWsAll(); scExpectChar(':',"':' after definition name"); scSkipWsAll();
+    TypeAST *ty=parseType();
     Expr *body=NULL;
-    if(tk()->kind==LT_EQ){ advanceTok(); skipNL(); body=parseExpr(); }
-    RawDef d; d.name=nm; d.type=ty; d.body=body; d.line=t->line; d.col=t->col; d.file=g_lex.filename;
+    {
+      ScSave sv=scSave(); scSkipWsAll();
+      if(scCur()=='='){ scAdv(); scSkipWsAll(); body=parseExpr(); }
+      else scRestore(sv);
+    }
+    RawDef d; d.name=nm; d.type=ty; d.body=body; d.line=line; d.col=col; d.file=g_filename;
     PUSH((*defs),(*n),(*cap),d);
     defTerminator();
   }
 }
+static void scExpectKw(const char *kw){
+  if(!scIdentAhead(kw)) DIE(g_scLine,g_scCol,"expected '%s', found %s",kw,scDescribe());
+  (void)scReadIdentRun();
+}
+static char *scReadAsmBlock(const char *what){
+  int line=g_scLine,col=g_scCol;
+  ScSave sv=scSave();
+  int ok=0;
+  if(scIsIdentStart(scCur())){
+    char *id=scReadIdentRun();
+    ok=(strcmp(id,"asm")==0&&scCur()=='|');
+  }
+  if(!ok){ scRestore(sv); DIE(line,col,"expected asm|...| body for %s, found %s",what,scDescribe()); }
+  scAdv();
+  size_t st=g_scPos;
+  while(scCur()&&scCur()!='|') scAdv();
+  if(!scCur()) DIE(line,col,"unterminated asm|...| block");
+  char *raw=xstrndup2(g_scSrc+st,g_scPos-st);
+  scAdv();
+  return raw;
+}
 static void parseProgram(void){
   for(;;){
-    while(tk()->kind==LT_NL||tk()->kind==LT_SEMI) advanceTok();
-    if(tk()->kind==LT_EOF) break;
-    if(isKw("theory")){
-      Token tw_ = *tk(); Token *t = &tw_; advanceTok(); skipNL(); char *nm=expectIdent("theory name"); skipNL(); expectKw("is"); skipNL();
-      TheoryLayer L; memset(&L,0,sizeof L); L.name=nm; L.line=t->line; PUSH(g_theories,g_nTheories,g_capTheories,L);
+    scSkipWsAll();
+    while(scCur()==';'){ scAdv(); scSkipWsAll(); }
+    if(!scCur()) break;
+    int line=g_scLine,col=g_scCol;
+    if(scIdentAhead("theory")){
+      (void)scReadIdentRun(); scSkipWsAll();
+      char *nm=scReadIdentEx("theory name"); scSkipWsAll();
+      scExpectKw("is"); scSkipWsAll();
+      TheoryLayer L; memset(&L,0,sizeof L); L.name=nm; L.line=line;
+      PUSH(g_theories,g_nTheories,g_capTheories,L);
       parseDefsInto(&g_theories[g_nTheories-1].defs,&g_theories[g_nTheories-1].n,&g_theories[g_nTheories-1].cap,0);
-    } else if(isKw("impl")){
-      Token tw_ = *tk(); Token *t = &tw_; advanceTok(); skipNL(); char *nm=expectIdent("theory name after 'impl'"); skipNL(); expectKw("for"); skipNL(); char *arch=expectIdent("architecture after 'for'"); skipNL(); expectKw("is"); skipNL();
-      ImplLayer L; memset(&L,0,sizeof L); L.name=nm; L.arch=arch; L.line=t->line; PUSH(g_impls,g_nImpls,g_capImpls,L);
+    } else if(scIdentAhead("impl")){
+      (void)scReadIdentRun(); scSkipWsAll();
+      char *nm=scReadIdentEx("theory name after 'impl'"); scSkipWsAll();
+      scExpectKw("for"); scSkipWsAll();
+      char *arch=scReadIdentEx("architecture after 'for'"); scSkipWsAll();
+      scExpectKw("is"); scSkipWsAll();
+      ImplLayer L; memset(&L,0,sizeof L); L.name=nm; L.arch=arch; L.line=line;
+      PUSH(g_impls,g_nImpls,g_capImpls,L);
       parseDefsInto(&g_impls[g_nImpls-1].defs,&g_impls[g_nImpls-1].n,&g_impls[g_nImpls-1].cap,0);
-    } else if(isKw("elaborate")){
-      Token tw_ = *tk(); Token *t = &tw_; advanceTok(); skipNL(); char *tag=expectIdent("literal tag after 'elaborate'"); skipNL(); expectKw("of"); skipNL();
-      TypeAST *ty=parseType(); skipNL(); expectKw("is"); skipNL();
-      ElabLayer L; memset(&L,0,sizeof L); L.tag=tag; L.type=ty; L.line=t->line; L.embedded=g_parseEmbedded; PUSH(g_elabs,g_nElabs,g_capElabs,L);
+    } else if(scIdentAhead("elaborate")){
+      (void)scReadIdentRun(); scSkipWsAll();
+      char *tag=scReadIdentEx("literal tag after 'elaborate'"); scSkipWsAll();
+      scExpectKw("of"); scSkipWsAll();
+      TypeAST *ty=parseType(); scSkipWsAll();
+      scExpectKw("is"); scSkipWsAll();
+      ElabLayer L; memset(&L,0,sizeof L); L.tag=tag; L.type=ty; L.line=line; L.embedded=g_parseEmbedded;
+      PUSH(g_elabs,g_nElabs,g_capElabs,L);
       parseDefsInto(&g_elabs[g_nElabs-1].defs,&g_elabs[g_nElabs-1].n,&g_elabs[g_nElabs-1].cap,1);
-    } else if(isKw("header")||isKw("footer")){
-      int isHeader=isKw("header"); Token tw_ = *tk(); Token *t = &tw_; advanceTok(); skipNL(); expectKw("for"); skipNL(); char *arch=expectIdent("architecture"); skipNL(); expectKw("is"); skipNL();
-      if(tk()->kind!=LT_ASM){ char b[128]; die_at(g_lex.filename,tk()->line,tk()->col,"expected asm|...| body for %s, found %s",isHeader?"header":"footer",tokDescribe(tk(),b,sizeof b)); }
-      char *txt=tk()->raw; advanceTok();
-      AsmBlockLayer L; L.arch=arch; L.text=txt; L.line=t->line;
-      if(isHeader) PUSH(g_headers,g_nHeaders,g_capHeaders,L); else PUSH(g_footers,g_nFooters,g_capFooters,L);
-      if(tk()->kind==LT_SEMI) advanceTok();
-    } else if(isKw("main")){
-      Token tw_ = *tk(); Token *t = &tw_; advanceTok(); skipNL(); expectKw("is"); skipNL();
-      if(g_nMains>0) die_at(g_lex.filename,t->line,t->col,"duplicate 'main' layer");
-      g_nMains++; g_mainLine=t->line; g_mainCol=t->col; g_mainExpr=parseExpr();
-      if(tk()->kind==LT_SEMI) advanceTok();
+    } else if(scIdentAhead("header")||scIdentAhead("footer")){
+      int isHeader=scIdentAhead("header");
+      (void)scReadIdentRun(); scSkipWsAll();
+      scExpectKw("for"); scSkipWsAll();
+      char *arch=scReadIdentEx("architecture"); scSkipWsAll();
+      scExpectKw("is"); scSkipWsAll();
+      char *txt=scReadAsmBlock(isHeader?"header":"footer");
+      AsmBlockLayer L; L.arch=arch; L.text=txt; L.line=line;
+      if(isHeader) PUSH(g_headers,g_nHeaders,g_capHeaders,L);
+      else PUSH(g_footers,g_nFooters,g_capFooters,L);
+      if(scCur()==';') scAdv();
+    } else if(scIdentAhead("main")){
+      (void)scReadIdentRun(); scSkipWsAll();
+      scExpectKw("is"); scSkipWsAll();
+      if(g_nMains>0) DIE(line,col,"duplicate 'main' layer");
+      g_nMains++; g_mainLine=line; g_mainCol=col; g_mainExpr=parseExpr();
+      if(scCur()==';') scAdv();
     } else {
-      char b[128]; die_at(g_lex.filename,tk()->line,tk()->col,"expected layer ('theory', 'impl', 'elaborate', 'header', 'footer' or 'main'), found %s",tokDescribe(tk(),b,sizeof b));
+      DIE(line,col,"expected layer ('theory', 'impl', 'elaborate', 'header', 'footer' or 'main'), found %s",scDescribe());
     }
   }
 }
@@ -1053,6 +1437,11 @@ static Expr *expandExpr(Expr *e){
      Expr *r=mkExpr(SA_COMP,e->line,e->col); r->a=expandExpr(e->a); r->b=expandExpr(e->b); return r; }
    case SA_PAIR: case SA_CASE: case SA_COMP: {
      Expr *r=mkExpr(e->kind,e->line,e->col); r->a=expandExpr(e->a); r->b=expandExpr(e->b); return r; }
+   case SA_MIXFIX: {
+     Expr *r=mkExpr(SA_MIXFIX,e->line,e->col); r->name=e->name; r->nargs=e->nargs;
+     r->args=xmalloc(sizeof(Expr*)*(size_t)(e->nargs>0?e->nargs:1));
+     for(int i=0;i<e->nargs;i++) r->args[i]=expandExpr(e->args[i]);
+     return r; }
   }
   return e;
 }
@@ -1154,6 +1543,12 @@ static Ty *peekRes(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
      Ty *hintC=NULL; Ty *hr=hint?resolveTy(hint):NULL;
      if(hr&&hr->kind==TY_ARROW) hintC=hr->b;
      return peekRes(e->a,TA,hintC,elabCtx); }
+   case SA_MIXFIX: {
+     Symbol *sym=resolveSurfName(e,elabCtx);
+     Ty *T=instantiateScheme(sym->scheme,&sym->schemeVars);
+     Ty *c=T;
+     for(int i=0;i<e->nargs;i++){ Ty *cr=resolveTy(c); if(cr&&cr->kind==TY_ARROW) c=cr->b; else break; }
+     return c; }
    case SA_COMP: {
      Ty *A=peekRes(e->b,ctx,NULL,elabCtx);
      Ty *ta=peekRes(e->a,A,hint,elabCtx);
@@ -1254,6 +1649,17 @@ static Ty *synthSurf(Expr *e,Ty *ctx,Ty *hint,const char *elabCtx){
        e->mode=SM_MORPH;
      }
      break; }
+   case SA_MIXFIX: {
+     Symbol *sym=resolveSurfName(e,elabCtx);
+     Ty *T=instantiateScheme(sym->scheme,&sym->schemeVars);
+     Ty *cur=T;
+     for(int i=0;i<e->nargs;i++){
+       Ty *cr=resolveTy(cur);
+       if(!cr||cr->kind!=TY_ARROW){ char *st=tyToString(T); DIE(e->line,e->col,"mixfix combinator '%s' does not take %d arguments: its type %s is not a chain of %d arrows",e->name,e->nargs,st,e->nargs); }
+       synthSurf(e->args[i],ctx,cr->a,elabCtx);
+       cur=cr->b;
+     }
+     e->mode=SM_MORPH; res=cur; break; }
    default:
      DIE(e->line,e->col,"internal: unexpected surface node kind=%d (yuta has no lambdas/binders)",e->kind);
   }
@@ -1328,6 +1734,10 @@ static Core *desugarApp(Expr *e,Core *ctx){
      break; }
    case SA_PAIR: { Core *pr=mkCore(C_PAIR,e->line,e->col); pr->a=desugarApp(e->a,ctx); pr->b=desugarApp(e->b,ctx); r=pr; break; }
    case SA_CASE: { Core *app=mkCore(C_APP,e->line,e->col); app->a=desugarFun(e); app->b=ctx; r=app; break; }
+   case SA_MIXFIX: {
+     Core *r2=mkCore(C_CONST,e->line,e->col); r2->symIdx=e->symIdx;
+     for(int i=0;i<e->nargs;i++){ Core *app=mkCore(C_APP,e->line,e->col); app->a=r2; app->b=desugarApp(e->args[i],ctx); r2=app; }
+     r=r2; break; }
    default: DIE(e->line,e->col,"internal: bad surface node in desugarApp"); break;
   }
   return finCore(r,e);
@@ -1354,6 +1764,9 @@ static Core *desugarFun(Expr *e){
      } else { int bid=newBinder("%ctx"); Core *inner=mkCore(C_APP,e->line,e->col); inner->a=desugarFun(e->b); inner->b=mkVarCore(bid,e); Core *outer=mkCore(C_APP,e->line,e->col); outer->a=desugarFun(e->a); outer->b=inner; r=mkLamWith(bid,outer,e); }
      break; }
    case SA_PAIR: { int bid=newBinder("%ctx"); Core *pr=mkCore(C_PAIR,e->line,e->col); pr->a=desugarApp(e->a,mkVarCore(bid,e)); pr->b=desugarApp(e->b,mkVarCore(bid,e)); r=mkLamWith(bid,pr,e); break; }
+   case SA_MIXFIX: { int bid=newBinder("%ctx"); Core *r2=mkCore(C_CONST,e->line,e->col); r2->symIdx=e->symIdx;
+     for(int i=0;i<e->nargs;i++){ Core *app=mkCore(C_APP,e->line,e->col); app->a=r2; app->b=desugarApp(e->args[i],mkVarCore(bid,e)); r2=app; }
+     r=mkLamWith(bid,r2,e); break; }
    case SA_CASE: { int bid=newBinder("%sum"); Core *cs=mkCore(C_CASE,e->line,e->col); cs->a=desugarFun(e->a); cs->b=desugarFun(e->b); cs->c=mkVarCore(bid,e); r=mkLamWith(bid,cs,e); break; }
    default: DIE(e->line,e->col,"internal: bad surface node in desugarFun"); break;
   }
@@ -1709,23 +2122,21 @@ static long long evalNatConst(NatExpr *e,Core *node){
   return a.konst;
 }
 static unsigned long long maskFor(long long n){ if(n<=0) return 0; if(n>=64) return ~0ULL; return (1ULL<<n)-1ULL; }
-static void emitMovImm(StrBuf *b,const char *reg,unsigned long long v){
-  if(v==0) sb_addf(b," xor %s,%s\n",reg,reg);
-  else if(v==~0ULL) sb_addf(b," mov %s,-1\n",reg);
-  else sb_addf(b," mov %s,0x%llx\n",reg,v);
-}
 static void ensureAsm(Core *e){
   if(e->asmEmitted) return; e->asmEmitted=1;
   int id=g_labelCounter++;
   snprintf(e->asmCodeLabel,sizeof e->asmCodeLabel,"Lyuta_asm_%d",id);
   snprintf(e->asmDataLabel,sizeof e->asmDataLabel,"Lyuta_asmcl_%d",id);
   char *ex=expandUuid(e->asmText?e->asmText:"");
-  sb_addf(&g_primBuf,".p2align 4\n%s:\n%s\n ret\n",e->asmCodeLabel,ex);
+  sb_addf(&g_primBuf,"%s:\n%s\n ret\n",e->asmCodeLabel,ex);
 }
 
-typedef struct { int binderId; int offset; } SlotEnt;
+/* Frame slots are LOGICAL word indices (arch-neutral): slot 0 is the
+ * saved frame pointer and slot 1 the env pointer (both maintained by the
+ * __yuta_enter/__yuta_leave ABI routines); compiler locals start at 2. */
+typedef struct { int binderId; int slot; } SlotEnt;
 static int slotOffset(SlotEnt *slots,int n,int bid,Core *node){
-  for(int i=0;i<n;i++) if(slots[i].binderId==bid) return slots[i].offset;
+  for(int i=0;i<n;i++) if(slots[i].binderId==bid) return slots[i].slot;
   DIE(node?node->line:1,node?node->col:1,"internal error: unbound variable in code generation");
   return 0;
 }
@@ -1762,24 +2173,28 @@ static void compileLamBodyInto(Core *e){
   StrBuf *saved=g_cur; g_cur=&g_bodiesBuf;
   computeCaptures(e);
   if(!e->codeLabel[0]) snprintf(e->codeLabel,sizeof e->codeLabel,"Lyuta_lam_%d",g_labelCounter++);
-  int total=e->ncap+1+e->nb;
-  int frame=((total*8)+15)/16*16;
-  int rootOff=(e->ncap+1)*8;
-  emit(".p2align 4\n%s:\n push rbp\n mov rbp,rsp\n",e->codeLabel);
-  if(frame>0) emit(" sub rsp,%d\n",frame);
-  emit(" mov [rbp-%d],rax\n",rootOff);
-  for(int i=0;i<e->ncap;i++) emit(" mov rcx,[rdi+%d]\n mov [rbp-%d],rcx\n",i*8,(i+1)*8);
+  /* logical slots: 0=saved frame, 1=env, 2..2+ncap-1 captures,
+   * 2+ncap argument, then one slot per pattern binder */
+  int argSlot=2+e->ncap;
+  int total=argSlot+1+e->nb;
+  emit("%s:\n call __yuta_enter\n.dw %d\n",e->codeLabel,total);
+  emit(" call __yuta_storeslot\n.dw %d\n",argSlot); /* acc = argument on entry */
   SlotEnt *ns=xmalloc(sizeof(SlotEnt)*(total?total:1)); int nn=0;
-  for(int i=0;i<e->ncap;i++){ ns[nn].binderId=e->captures[i]; ns[nn].offset=(i+1)*8; nn++; }
+  for(int i=0;i<e->ncap;i++){
+    emit(" call __yuta_loadslot\n.dw 1\n");      /* acc = env */
+    emit(" call __yuta_wordidx\n.dw %d\n",i);    /* acc = env[i] = capture i */
+    emit(" call __yuta_storeslot\n.dw %d\n",2+i);
+    ns[nn].binderId=e->captures[i]; ns[nn].slot=2+i; nn++;
+  }
   for(int j=0;j<e->nb;j++){
-    int off=(e->ncap+2+j)*8;
-    emit(" mov rcx,[rbp-%d]\n",rootOff);
-    for(int s2=0;s2<e->patStepsLen[j];s2++) emit(e->patSteps[j][s2]==0?" mov rcx,[rcx]\n":" mov rcx,[rcx+8]\n");
-    emit(" mov [rbp-%d],rcx\n",off);
-    ns[nn].binderId=e->binderIds[j]; ns[nn].offset=off; nn++;
+    int slot=argSlot+1+j;
+    emit(" call __yuta_loadslot\n.dw %d\n",argSlot);
+    for(int s2=0;s2<e->patStepsLen[j];s2++) emit(" call __yuta_wordidx\n.dw %d\n",e->patSteps[j][s2]);
+    emit(" call __yuta_storeslot\n.dw %d\n",slot);
+    ns[nn].binderId=e->binderIds[j]; ns[nn].slot=slot; nn++;
   }
   compileCore(e->body,ns,nn);
-  emit(" leave\n ret\n");
+  emit(" call __yuta_leave\n.dw %d\n ret\n",total);
   g_cur=saved;
 }
 static void compileLamCreation(Core *e,SlotEnt *slots,int nslots){
@@ -1787,20 +2202,20 @@ static void compileLamCreation(Core *e,SlotEnt *slots,int nslots){
   if(!e->codeLabel[0]) snprintf(e->codeLabel,sizeof e->codeLabel,"Lyuta_lam_%d",g_labelCounter++);
   if(!e->queued){ e->queued=1; PUSH(g_lamQueue,g_lamQN,g_lamQCap,e); }
   if(e->ncap>0){
-    for(int i=0;i<e->ncap;i++) emit(" mov rax,[rbp-%d]\n push rax\n",slotOffset(slots,nslots,e->captures[i],e));
-    emit(" mov rax,[rip+__yuta_arena_ptr]\n add qword ptr [rip+__yuta_arena_ptr],%d\n",e->ncap*8);
-    for(int i=e->ncap-1;i>=0;i--){ emit(" pop rcx\n"); emit(" mov [rax+%d],rcx\n",i*8); }
-    emit(" push rax\n mov rax,[rip+__yuta_arena_ptr]\n add qword ptr [rip+__yuta_arena_ptr],16\n pop rcx\n mov [rax+8],rcx\n");
+    for(int i=0;i<e->ncap;i++){
+      emit(" call __yuta_loadslot\n.dw %d\n",slotOffset(slots,nslots,e->captures[i],e));
+      emit(" call __yuta_push\n");
+    }
+    emit(" call __yuta_mkblock\n.dw %d\n",e->ncap); /* acc = env block */
   } else {
-    emit(" mov rax,[rip+__yuta_arena_ptr]\n add qword ptr [rip+__yuta_arena_ptr],16\n mov qword ptr [rax+8],0\n");
+    emit(" call __yuta_imm\n.dw 0\n"); /* no captures: env = 0 */
   }
-  emit(" lea rcx,[rip+%s]\n mov [rax],rcx\n",e->codeLabel);
+  emit(" call __yuta_mklam\n.dw %s\n",e->codeLabel); /* acc = closure [code][env] */
 }
 static void emitBitsConstEval(long long nbits,unsigned long long word,Core *node){
   if(nbits<0||nbits>64) DIE(node->line,node->col,"bits size %lld out of range (0..64)",nbits);
   word&=maskFor(nbits);
-  StrBuf tmp; sb_init(&tmp);
-  emitMovImm(&tmp,"rax",word); sb_adds(g_cur,tmp.s);
+  emit(" call __yuta_imm\n.dw %llu\n",word);
 }
 /* After evaluating a core node whose (checked) type is bits[n] with a
  * concrete n, mask the register value to n bits.  bits values are plain
@@ -1817,9 +2232,8 @@ static void emitMaskBits(Core *e){
   Aff a=affineOf(t->nat);
   if(a.n!=0) return; /* symbolic size */
   long long n=a.konst;
-  if(n<=0){ emit(" xor eax,eax\n"); return; }
-  if(n>=64) return;
-  emit(" mov rcx,64\n sub rcx,%lld\n mov rdx,-1\n shr rdx,cl\n and rax,rdx\n",n);
+  if(n<0) n=0;
+  emit(" call __yuta_mask\n.dw %lld\n",n); /* routine masks acc to n bits (noop if n >= word bits) */
 }
 static void compileCore(Core *e,SlotEnt *slots,int nslots){
   compileCoreRaw(e,slots,nslots);
@@ -1827,29 +2241,32 @@ static void compileCore(Core *e,SlotEnt *slots,int nslots){
 }
 static void compileCoreRaw(Core *e,SlotEnt *slots,int nslots){
   switch(e->kind){
-   case C_VAR: emit(" mov rax,[rbp-%d]\n",slotOffset(slots,nslots,e->binderId,e)); return;
+   case C_VAR: emit(" call __yuta_loadslot\n.dw %d\n",slotOffset(slots,nslots,e->binderId,e)); return;
    case C_BITSCONST: emitBitsConstEval(e->bitsN,e->bitsW,e); return;
-   case C_UNIT: emit(" lea rax,[rip+__yuta_unit]\n"); return;
-   case C_ASM: ensureAsm(e); emit(" lea rax,[rip+%s]\n",e->asmDataLabel); return;
+   case C_UNIT: emit(" call __yuta_imm\n.dw __yuta_unit\n"); return;
+   case C_ASM: ensureAsm(e); emit(" call __yuta_imm\n.dw %s\n",e->asmDataLabel); return;
    case C_LAM: compileLamCreation(e,slots,nslots); return;
-   case C_CONST: emit(" mov rax,[rip+%s]\n",cellLabel(e->symIdx)); return;
+   case C_CONST:
+     emit(" call __yuta_imm\n.dw %s\n",cellLabel(e->symIdx));
+     emit(" call __yuta_wordidx\n.dw 0\n"); /* acc = [cell] */
+     return;
    case C_APP:
      compileCore(e->a,slots,nslots);
-     emit(" push rax\n");
+     emit(" call __yuta_push\n");
      compileCore(e->b,slots,nslots);
-     emit(" mov rcx,[rsp]\n mov rdi,[rcx+8]\n add rsp,8\n mov rcx,[rcx]\n call rcx\n");
+     emit(" call __yuta_callind\n");
      return;
    case C_PAIR:
      compileCore(e->a,slots,nslots);
-     emit(" push rax\n");
+     emit(" call __yuta_push\n");
      compileCore(e->b,slots,nslots);
-     emit(" mov r9,rax\n pop rcx\n mov rax,[rip+__yuta_arena_ptr]\n add qword ptr [rip+__yuta_arena_ptr],16\n mov [rax],rcx\n mov [rax+8],r9\n");
+     emit(" call __yuta_pair\n");
      return;
    case C_CASE:
-     compileCore(e->a,slots,nslots); emit(" push rax\n");
-     compileCore(e->b,slots,nslots); emit(" push rax\n");
+     compileCore(e->a,slots,nslots); emit(" call __yuta_push\n");
+     compileCore(e->b,slots,nslots); emit(" call __yuta_push\n");
      compileCore(e->c,slots,nslots);
-     emit(" mov r9,[rax+8]\n cmp qword ptr [rax],0\n je 1f\n pop rcx\n jmp 2f\n1:\n add rsp,8\n pop rcx\n2:\n mov rdi,[rcx+8]\n mov rax,r9\n mov rcx,[rcx]\n call rcx\n");
+     emit(" call __yuta_case\n");
      return;
   }
 }
@@ -1880,19 +2297,20 @@ static char *generateAsm(void){
   for(int i=0;i<g_topoN;i++){
     int idx=g_topo[i]; Symbol *s=&g_syms[idx];
     compileCore(s->coreBody,NULL,0);
-    emit(" mov [rip+%s],rax\n",cellLabel(idx));
+    emit(" call __yuta_storecell\n.dw %s\n",cellLabel(idx));
   }
-  emit(" mov rax,[rip+%s]\n mov rdi,[rax+8]\n mov rcx,[rax]\n lea rax,[rip+__yuta_unit]\n call rcx\n mov eax,60\n xor edi,edi\n syscall\n",cellLabel(mainIdx));
+  /* apply main to unit, then exit via the backend routine */
+  emit(" call __yuta_imm\n.dw %s\n call __yuta_wordidx\n.dw 0\n call __yuta_push\n call __yuta_imm\n.dw __yuta_unit\n call __yuta_callind\n call __yuta_exit\n",cellLabel(mainIdx));
   while(g_lamQHead<g_lamQN){ Core *e=g_lamQueue[g_lamQHead++]; compileLamBodyInto(e); }
   StrBuf out; sb_init(&out);
   AsmBlockLayer *hdr=findBlock(g_headers,g_nHeaders,g_arch,"header",NULL);
   if(hdr){ char *ex=expandUuid(hdr->text); sb_adds(&out,ex); sb_adds(&out,"\n"); }
-  sb_adds(&out,".intel_syntax noprefix\n.text\n.globl _start\n");
+  sb_adds(&out,".section text\n");
   sb_adds(&out,g_codeBuf.s);
   sb_adds(&out,g_bodiesBuf.s);
   sb_adds(&out,g_primBuf.s);
-  sb_adds(&out,".data\n.p2align 3\n__yuta_unit:\n .quad 0\n__yuta_arena_ptr:\n .quad __yuta_arena\n");
-  for(int i=0;i<g_nSyms;i++) sb_addf(&out,"%s:\n .quad 0\n",cellLabel(i));
+  sb_adds(&out,".section data\n");
+  for(int i=0;i<g_nSyms;i++) sb_addf(&out,"%s: .cell\n",cellLabel(i));
   /* asm closures: walk all cores */
   /* (collected by traversing every core body) */
   {
@@ -1901,24 +2319,24 @@ static char *generateAsm(void){
     for(int i=0;i<g_nSyms;i++) if(g_syms[i].coreBody) PUSH(stack,sn,sc,g_syms[i].coreBody);
     while(sn>0){
       Core *e=stack[--sn];
-      if(e->kind==C_ASM&&e->asmEmitted) sb_addf(&out,"%s:\n .quad %s,0\n",e->asmDataLabel,e->asmCodeLabel);
+      if(e->kind==C_ASM&&e->asmEmitted) sb_addf(&out,"%s: .dw %s\n.dw 0\n",e->asmDataLabel,e->asmCodeLabel);
       if(e->a) PUSH(stack,sn,sc,e->a); if(e->b) PUSH(stack,sn,sc,e->b); if(e->c) PUSH(stack,sn,sc,e->c); if(e->body) PUSH(stack,sn,sc,e->body);
     }
   }
-  sb_adds(&out,".bss\n.p2align 4\n__yuta_arena:\n .space 16777216\n");
+  sb_adds(&out,".section text\n");
   AsmBlockLayer *ftr=findBlock(g_footers,g_nFooters,g_arch,"footer",NULL);
   if(ftr){ char *ex=expandUuid(ftr->text); sb_adds(&out,ex); sb_adds(&out,"\n"); }
-  sb_adds(&out,".section .note.GNU-stack,\"\",@progbits\n");
   return out.s;
 }
 
 /* ------------------------------------------------------------------- main */
 static void usage(FILE *f){
-  fprintf(f,"usage: yuta [--arch NAME] [--exe] -o OUT  LIB.yu... FILE.yu   (or: yuta ... FILE.yu > out.s)\n");
+  fprintf(f,"usage: yuta [--arch NAME] -o OUT.asm  LIB.yu... FILE.yu   (or: yuta ... FILE.yu > out.asm)\n");
   fprintf(f,"  yuta [options] FILE.yu...   (library files first; all layers are pooled into one program)\n");
-  fprintf(f,"  --arch NAME   target architecture (only x86_64 is implemented)\n");
-  fprintf(f,"  --exe         assemble and link OUT as an executable (via cc -nostdlib)\n");
-  fprintf(f,"  -o OUT        output file (assembly, or executable with --exe); default stdout / a.out\n");
+  fprintf(f,"  --arch NAME   backend name: selects impl/header/footer layers (default x86_64).  The compiler\n");
+  fprintf(f,"                itself knows no architecture and only prints assembly text; assembling is done\n");
+  fprintf(f,"                by the matching assembler tool (gasm for x86_64, smasm for sm83, cc/as, rgbasm...)\n");
+  fprintf(f,"  -o OUT        assembly output file; default stdout\n");
 }
 static char *readFile(const char *path,size_t *lenOut){
   FILE *f=fopen(path,"rb"); if(!f){ fprintf(stderr,"yuta: cannot open '%s'\n",path); exit(1); }
@@ -1932,22 +2350,20 @@ static void writeFile(const char *path,const char *data){
   fputs(data,f); fclose(f);
 }
 int main(int argc,char **argv){
-  const char *inputs[256]; int nInputs=0; const char *output=NULL; int exe=0;
+  const char *inputs[256]; int nInputs=0; const char *output=NULL;
   for(int i=1;i<argc;i++){
     if(strcmp(argv[i],"-o")==0){ if(++i>=argc){ usage(stderr); return 2; } output=argv[i]; }
     else if(strcmp(argv[i],"--arch")==0){ if(++i>=argc){ usage(stderr); return 2; } g_arch=argv[i]; }
-    else if(strcmp(argv[i],"--exe")==0) exe=1;
     else if(strcmp(argv[i],"--help")==0||strcmp(argv[i],"-h")==0){ usage(stdout); return 0; }
     else if(argv[i][0]=='-'&&argv[i][1]){ fprintf(stderr,"yuta: unknown option '%s'\n",argv[i]); usage(stderr); return 2; }
     else if(nInputs<256) inputs[nInputs++]=argv[i];
     else { fprintf(stderr,"yuta: too many input files\n"); return 2; }
   }
   if(!nInputs){ usage(stderr); return 2; }
-  if(strcmp(g_arch,"x86_64")!=0){ fprintf(stderr,"yuta: unsupported architecture '%s' (only x86_64 code generation is implemented)\n",g_arch); return 1; }
 
   for(int fi=0;fi<nInputs;fi++){
     size_t len=0; char *src=readFile(inputs[fi],&len); g_filename=inputs[fi];
-    lexInit(src,len,inputs[fi]); g_depth=0;
+    scInit(src,len,inputs[fi]);
     parseProgram();
   }
 
@@ -1974,17 +2390,7 @@ int main(int argc,char **argv){
 
   if(getenv("YUTA_DEBUG")) fprintf(stderr,"[codegen]\n");
   char *asmText=generateAsm();
-  if(exe){
-    const char *outPath=output?output:"a.out";
-    char tmp[4096]; snprintf(tmp,sizeof tmp,"%s.s",outPath);
-    writeFile(tmp,asmText);
-    char cmd[8192]; snprintf(cmd,sizeof cmd,"cc -nostdlib -o '%s' '%s'",outPath,tmp);
-    int rc=system(cmd);
-    if(rc!=0){ fprintf(stderr,"yuta: assembler/linker failed (asm written to %s)\n",tmp); return 1; }
-  } else if(output){
-    writeFile(output,asmText);
-  } else {
-    fputs(asmText,stdout);
-  }
+  if(output) writeFile(output,asmText);
+  else fputs(asmText,stdout);
   return 0;
 }

@@ -4,6 +4,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 YUTA=${YUTA:-./yuta}
+GASM=${GASM:-./gasm}
 LIB="lib/ccc.yu lib/ccc-x86_64.yu lib/bits.yu lib/bits-x86_64.yu lib/io.yu lib/io-x86_64.yu lib/elaborates.yu"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT INT TERM
@@ -11,10 +12,10 @@ PASS=0; FAIL=0
 
 run_prog() { # name source expected_stdout [stdin_file]
   name=$1; src=$2; want=$3; stdin_file=${4:-/dev/null}
-  if ! timeout 10 $YUTA $LIB "$src" -o "$TMP/$name.s" 2>"$TMP/$name.err"; then
+  if ! timeout 10 $YUTA $LIB "$src" -o "$TMP/$name.asm" 2>"$TMP/$name.err"; then
     echo "FAIL $name (compile): $(head -1 "$TMP/$name.err")"; FAIL=$((FAIL+1)); return
   fi
-  if ! cc -nostdlib -o "$TMP/$name" "$TMP/$name.s" 2>"$TMP/$name.err"; then
+  if ! timeout 10 $GASM "$TMP/$name.asm" -o "$TMP/$name" 2>"$TMP/$name.err"; then
     echo "FAIL $name (assemble): $(head -1 "$TMP/$name.err")"; FAIL=$((FAIL+1)); return
   fi
   timeout 5 "$TMP/$name" < "$stdin_file" > "$TMP/$name.out" 2>/dev/null
@@ -48,6 +49,20 @@ theory Arith is
 main is m1
 YUEOF
 run_prog arith "$TMP/arith.yu" "/"
+
+cat > "$TMP/mixfix.yu" <<'YUEOF'
+theory Mix is
+  type Nat = bits[8];
+  _+_ : Nat -> Nat -> Nat;
+  [_] : Nat -> Nat;
+  #inc_ : Nat -> Nat;
+impl Mix for x86_64 is
+  _+_ : bits[8] -> bits[8] -> bits[8] = curry ∘ badd;
+  [_] : bits[8] -> bits[8] = id;
+  #inc_ : bits[8] -> bits[8] = badd ∘ <id, one8 ∘ unit>;
+main is put ∘ <stdout ∘ tt, [ #inc hex|2A| ] + hex|04|>
+YUEOF
+run_prog mixfix "$TMP/mixfix.yu" "/"
 
 cat > "$TMP/recursive.yu" <<'YUEOF'
 theory Bad is

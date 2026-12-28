@@ -63,6 +63,8 @@ type, built only from:
 | `name` | a combinator (definition) used as a morphism |
 | `f ∘ g` | composition: first `g`, then `f` |
 | `f g` | juxtaposition = composition, right-associative |
+| `a + b` | mixfix application (see below): a declared `_+_` pattern |
+| `[x]`, `#f x` | wrapped/prefix mixfix forms of declared patterns `[_]`, `#f_` |
 | `<f, g>` | pairing: both `f` and `g` applied to the same input |
 | `[f, g]` | case analysis on a sum input |
 | `utf-8\|...\|`, `hex\|...\|`, `rat\|...\|` | literals (see below) |
@@ -70,6 +72,29 @@ type, built only from:
 
 Example: `<snd, fst>` is swap; `put ∘ <stdout ∘ tt, utf-8\|A\|>` prints
 `A` (the context `1` flows through `∘` and `<...>`).
+
+**Mixfix combinators.** The parser is *scannerless* (no lexer, no token
+stream): it works directly on the source characters. A combinator name
+may be a **mixfix pattern** — literal chunks of arbitrary symbols
+separated by holes written `_` — declared like any other combinator
+(with a `type` alias first if you like):
+
+```
+type Nat = bits[8];
+_+_ : Nat -> Nat -> Nat;
+[_] : Nat -> Nat;
+#inc_ : Nat -> Nat;
+```
+
+At use sites the pattern is matched literally (whitespace may surround
+the chunks) and each hole takes a full sub-expression:
+`hex|A| + hex|B|`, `[x]`, `#inc x`-style prefix forms, or longer forms
+such as `a if b else c` for a pattern `_if_else_`. A hole is a
+maximal `_` run not flanked by identifier characters on both sides, so
+plain names like `my_func` are unaffected. Declare a pattern before
+using it (libraries do). One chain — `∘`, juxtaposition and mixfix
+operators — is a single right-associative sequence (APL-style: no
+precedence, the rightmost operator applies first).
 
 Because there are no binders, a closed function used as a *value*
 (arguments of `apply`/`curry`/`fix`, branches of `case`/`cases`) is
@@ -135,9 +160,10 @@ replaced by a fresh number, for generating unique local labels
 
 Primitive combinators in an `impl` layer reduce to `asm|...|` strings
 (e.g. `inr` builds a `[tag=1, payload]` block). The compiler core only
-provides: lexer/parser, elaborate folding, the point-free checker,
-acyclicity/affine/reachability checks, and x86-64 code generation for
-core terms.
+provides: a scannerless parser, elaborate folding, the point-free
+checker, acyclicity/affine/reachability checks, and printing of the
+architecture-neutral assembly skeleton between the backend library's
+`header`/`footer` layers.
 
 **Representation — there is no runtime.** `bits[n]` values are plain
 machine integers in registers/stack slots, always masked to n bits
