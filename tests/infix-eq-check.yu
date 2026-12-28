@@ -1,0 +1,10 @@
+-- Stage 2: infix type equality (≡ and ==) desugars to Path U A B
+-- and is completely erased at compile time.
+theory InfixEqCheck is
+  a : bits[8] = utf-8|1|;
+  p : bits[8] ≡ bits[8] = refl;
+  q : (bits[8] -> bits[8]) == (bits[8] -> bits[8]) = refl;
+  r : a ≡[bits[8]] a = refl a;
+  s : a ==[bits[8]] a = refl a;
+  f : bits[8] -> bits[8] = apply ∘ <transport ∘ q, transport ∘ p>;
+main is put ∘ <stdout ∘ tt, apply ∘ <f, a>>

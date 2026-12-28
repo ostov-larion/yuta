@@ -96,6 +96,9 @@ run_prog transport_function tests/transport-function-check.yu "1"
 run_prog transport_universe tests/transport-universe-check.yu "1"
 run_prog transport_curry tests/transport-curry-check.yu "c"
 run_prog transport_alias tests/transport-alias-check.yu "1"
+run_prog infix_eq tests/infix-eq-check.yu "1"
+run_prog demorgan tests/demorgan-check.yu "1"
+run_prog cubical_full tests/cubical-full-check.yu "1"
 
 cat > "$TMP/path_boundary.yu" <<'YUEOF'
 theory Bad is
@@ -151,6 +154,13 @@ impl P for x86_64 is
 main is q
 YUEOF
 must_fail path_opaque "$TMP/path_opaque.yu" "path_opaque.yu:6:19: error: cannot eliminate an opaque path at runtime"
+
+cat > "$TMP/affine_dup.yu" <<'YUEOF'
+theory Bad is
+  useTwice : outlet[stdout] -> outlet[stdout] * outlet[stdout] = <id, id>;
+main is tt
+YUEOF
+must_fail affine_dup "$TMP/affine_dup.yu" "affine"
 
 cat > "$TMP/el_mismatch.yu" <<'YUEOF'
 theory Bad is
