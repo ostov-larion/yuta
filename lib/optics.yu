@@ -1,0 +1,22 @@
+-- lib/optics.yu -- profunctor / van Laarhoven-style lenses and prisms.
+-- A concrete lens S -> A is a pair (get : S -> A, set : (S * A) -> S).
+-- A concrete prism S -> A is a pair (preview : S -> (1 + A), review : A -> S).
+theory Optics is
+  protecting CCC;
+
+  -- Lens operations over (S -> A) * ((S * A) -> S).
+  view : ((S -> A) * ((S * A) -> S)) -> (S -> A) = fst;
+  set  : ((S -> A) * ((S * A) -> S)) -> ((S * A) -> S) = snd;
+  over : (((S -> A) * ((S * A) -> S)) * (A -> A)) -> (S -> S);
+
+  -- Standard product lenses.
+  lensFst : ((A * B) -> A) * (((A * B) * A) -> (A * B));
+  lensSnd : ((A * B) -> B) * (((A * B) * B) -> (A * B));
+
+  -- Prism operations over (S -> (1 + A)) * (A -> S).
+  preview : ((S -> (1 + A)) * (A -> S)) -> (S -> (1 + A)) = fst;
+  review  : ((S -> (1 + A)) * (A -> S)) -> (A -> S) = snd;
+
+  -- Standard sum prisms.
+  prismInl : ((A + B) -> (1 + A)) * (A -> (A + B));
+  prismInr : ((A + B) -> (1 + B)) * (B -> (A + B));

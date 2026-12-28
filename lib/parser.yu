@@ -1,0 +1,16 @@
+-- lib/parser.yu -- architecture-independent parser combinators.
+-- No machine word width (bits[64]/bits[8]) appears in this theory.
+-- A parser is parameterized over an abstract input stream `S` and token `C`:
+--   Parser S C A  =  S -> (1 + (A * S))
+theory Parser is
+  protecting CCC;
+
+  -- Core combinators (abstract over stream S, token C, result A/B).
+  pPure    : A -> (S -> (1 + (A * S)));
+  pFail    : 1 -> (S -> (1 + (A * S)));
+  pBind    : ((S -> (1 + (A * S))) * (A -> (S -> (1 + (B * S))))) -> (S -> (1 + (B * S)));
+  pAlt     : ((S -> (1 + (A * S))) * (S -> (1 + (A * S)))) -> (S -> (1 + (A * S)));
+  pSatisfy : (C -> (1 + 1)) -> (S -> (1 + (C * S)));
+  pToken   : C -> (S -> (1 + (C * S)));
+  pMany    : (S -> (1 + (A * S))) -> (S -> (1 + (R * S)));
+  pSepBy   : ((S -> (1 + (A * S))) * (S -> (1 + (B * S)))) -> (S -> (1 + (R * S)));

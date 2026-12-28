@@ -1,0 +1,38 @@
+-- lib/sys-io.yu -- architecture-independent conduit-based system IO.
+-- No machine word width (bits[64]/bits[8]) appears in this theory.
+-- Following the conduit model (Source / Sink / Conduit / fuse), every IO
+-- resource is an affine conduit channel (`inlet[tag]` or `outlet[tag]`).
+theory SysIO is
+  protecting CCC;
+  extending IO;
+
+  -- Conduit primitives: fuse connects upstream Source/Conduit to downstream.
+  await     : inlet[ch] -> (1 + (inlet[ch] * A));
+  yield     : (outlet[ch] * A) -> outlet[ch];
+  fuse      : ((inlet[a] -> outlet[b]) * (inlet[b] -> outlet[c])) -> (inlet[a] -> outlet[c]);
+  source    : (1 -> inlet[ch]);
+  sink      : (outlet[ch] -> 1);
+
+  -- File conduits (path/chunk types are abstract, independent of word size).
+  openRead  : P -> (1 + inlet[fd]);
+  openWrite : P -> (1 + outlet[fd]);
+  closeIn   : inlet[fd] -> 1;
+  closeOut  : outlet[fd] -> 1;
+  seekIn    : (inlet[fd] * N) -> inlet[fd];
+  seekOut   : (outlet[fd] * N) -> outlet[fd];
+  flushOut  : outlet[fd] -> outlet[fd];
+
+  -- Process & filesystem operations.
+  sysExit   : N -> 0;
+  sysArgv   : 1 -> R;
+  sysEnv    : P -> (1 + P);
+  sysStat   : P -> (1 + R);
+  sysMkdir  : P -> (1 + 1);
+  sysUnlink : P -> (1 + 1);
+
+  -- Network socket conduits (bidirectional inlet/outlet pair).
+  sockOpen   : P -> (1 + (inlet[sock] * outlet[sock]));
+  sockBind   : ((inlet[sock] * outlet[sock]) * P) -> (1 + (inlet[sock] * outlet[sock]));
+  sockListen : ((inlet[sock] * outlet[sock]) * N) -> (1 + (inlet[sock] * outlet[sock]));
+  sockAccept : (inlet[sock] * outlet[sock]) -> (1 + (inlet[conn] * outlet[conn]));
+  sockClose  : (inlet[conn] * outlet[conn]) -> 1;

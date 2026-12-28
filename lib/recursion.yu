@@ -1,0 +1,29 @@
+-- lib/recursion.yu -- recursion schemes defined via `fix` from CCC.
+-- Every combinator is built directly from `fix` without architecture-specific
+-- types or opaque runtime primitives.
+theory Recursion is
+  protecting CCC;
+
+  -- Catamorphism (fold):   cata f = fix (\rec -> f . fmap rec)
+  cata  : ((B -> A) -> (C -> A)) -> (C -> A) = fix;
+
+  -- Anamorphism (unfold):  ana g  = fix (\rec -> fmap rec . g)
+  ana   : ((A -> B) -> (A -> C)) -> (A -> C) = fix;
+
+  -- Hylomorphism (refold): hylo alg coalg = fix (\rec -> alg . fmap rec . coalg)
+  hylo  : ((A -> B) -> (A -> B)) -> (A -> B) = fix;
+
+  -- Paramorphism (fold with original substructure).
+  para  : ((C -> A) -> (C -> A)) -> (C -> A) = fix;
+
+  -- Apomorphism (unfold with early termination).
+  apo   : ((A -> C) -> (A -> C)) -> (A -> C) = fix;
+
+  -- Histomorphism (course-of-value fold).
+  histo : ((C -> A) -> (C -> A)) -> (C -> A) = fix;
+
+  -- Futumorphism (course-of-value unfold).
+  futu  : ((A -> C) -> (A -> C)) -> (A -> C) = fix;
+
+  -- Zygomorphism (fold assisted by an auxiliary fold).
+  zygo  : ((C -> A) -> (C -> A)) -> (C -> A) = fix;

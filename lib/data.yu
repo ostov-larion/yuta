@@ -1,0 +1,59 @@
+-- lib/data.yu -- architecture-independent standard algebraic data types.
+-- No machine word width (e.g. bits[64]) appears anywhere in this theory;
+-- representation choices belong strictly in `impl ... for <arch>` layers.
+theory Data is
+  protecting CCC;
+  extending NAT;
+
+  -- Booleans: 1 + 1 (inl = false, inr = true).
+  type Bool     = 1 + 1;
+  boolFalse     : 1 -> Bool = inl;
+  boolTrue      : 1 -> Bool = inr;
+  boolNot       : Bool -> Bool = case ∘ <inr, inl>;
+  boolAnd       : (Bool * Bool) -> Bool;
+  boolOr        : (Bool * Bool) -> Bool;
+
+  -- Arbitrary-precision numeric tower built on NAT's `Nat`.
+  type NatPlus  = Nat;               -- positive natural (>= 1; invariant: n > 0)
+  type Int      = Nat + Nat;         -- inl n = +n, inr n = -(n + 1)
+  type IntPlus  = NatPlus + NatPlus; -- nonzero integer: inl p = +p, inr p = -p
+  type Rat      = Int * NatPlus;     -- fraction (numerator, positive denominator)
+  type Irrat    = Nat -> Rat;        -- Cauchy sequence of rational approximations
+  type Complex  = Rat * Rat;         -- (real, imaginary)
+
+  -- Abstract character type (encoding-independent; concrete encodings like
+  -- UTF-8, UTF-16, UTF-32, or ASCII live in their own theories/impls).
+  charEq  : (C * C) -> Bool;
+
+  -- Dependent, polymorphic vectors: `Vec A n` is indexed by element type A
+  -- and natural length n.  Represented abstractly without raw pointers.
+  vecNil  : 1 -> V;
+  vecCons : (A * V) -> V;
+  vecLen  : V -> Nat;
+  vecHead : V -> (1 + A);
+  vecTail : V -> (1 + V);
+
+  -- String is a dependent vector of characters of a chosen encoding:
+  --   String E n = Vec (Char E) n
+  -- Length and encoding are independent of any machine word size.
+  strLen  : S -> Nat;
+  strNil  : 1 -> S;
+  strCons : (C * S) -> S;
+
+  -- Dependent, polymorphic matrices: `Matrix A rows cols` stores elements of
+  -- any type A with natural dimensions (rows, cols).
+  matRows : M -> Nat;
+  matCols : M -> Nat;
+  matGet  : (M * (Nat * Nat)) -> (1 + A);
+  matSet  : (M * ((Nat * Nat) * A)) -> M;
+
+  -- Numeric constructors & projections (no word-size assumptions).
+  natPlusMk : Nat -> NatPlus = nsucc;
+  intPos    : Nat -> Int = inl;
+  intNeg    : Nat -> Int = inr;
+  ratMk     : (Int * NatPlus) -> Rat = id;
+  ratNum    : Rat -> Int = fst;
+  ratDen    : Rat -> NatPlus = snd;
+  cplxMk    : (Rat * Rat) -> Complex = id;
+  cplxRe    : Complex -> Rat = fst;
+  cplxIm    : Complex -> Rat = snd;

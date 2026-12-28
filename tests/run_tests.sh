@@ -99,6 +99,33 @@ run_prog transport_alias tests/transport-alias-check.yu "1"
 run_prog infix_eq tests/infix-eq-check.yu "1"
 run_prog demorgan tests/demorgan-check.yu "1"
 run_prog cubical_full tests/cubical-full-check.yu "1"
+run_prog imports tests/import-check.yu "1"
+
+cat > "$TMP/import_unknown.yu" <<'YUEOF'
+theory Bad is
+  protecting NoSuchTheory;
+main is tt
+YUEOF
+must_fail import_unknown "$TMP/import_unknown.yu" "unknown theory 'NoSuchTheory'"
+
+cat > "$TMP/import_cycle.yu" <<'YUEOF'
+theory A is
+  protecting B;
+theory B is
+  extending A;
+main is tt
+YUEOF
+must_fail import_cycle "$TMP/import_cycle.yu" "cyclic theory import"
+
+cat > "$TMP/import_protect.yu" <<'YUEOF'
+theory Base is
+  x : bits[8] = utf-8|1|;
+theory Bad is
+  protecting Base;
+  x : bits[8] = utf-8|2|;
+main is tt
+YUEOF
+must_fail import_protect "$TMP/import_protect.yu" "cannot redefine 'x' from protecting theory 'Base'"
 
 cat > "$TMP/path_boundary.yu" <<'YUEOF'
 theory Bad is
