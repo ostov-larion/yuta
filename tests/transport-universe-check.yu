@@ -1,0 +1,5 @@
+-- A constant structural universe path is computable even though it is not
+-- written with refl.  Transport must reduce it without emitting C_TYPE.
+theory TransportUniverseCheck is
+  p : Path U bits[8] bits[8] = <i> type(bits[8]);
+main is put ∘ <stdout ∘ tt, apply ∘ <transport ∘ p, utf-8|1|>>

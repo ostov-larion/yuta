@@ -1,0 +1,5 @@
+-- Stage C: reflexivity makes transport the identity.  The path and its
+-- type-level endpoints are erased; the transported byte is not.
+theory TransportCheck is
+  p : Path U bits[8] bits[8] = refl;
+main is put ∘ <stdout ∘ tt, apply ∘ <transport ∘ p, utf-8|1|>>

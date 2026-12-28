@@ -199,6 +199,10 @@ elaborate stays acyclic.
   `bits[64]` arithmetic wraps naturally).
 - Dependent application is limited to nat/tag binders; dependent
   function *values* cannot be composed freely.
+- Cubical support is partial: reflexive and constant structural
+  universe paths can reduce, but general transport and full cubical
+  semantics are not implemented. Remaining opaque cubical values are
+  rejected at compile time instead of being silently emitted as unit.
 - Affine checking applies to channel-headed binders; the threading
   discipline (`get`/`put` return fresh channels) is the intended use.
 - `header`/`footer` asm text is emitted verbatim (plus `%uuid`).
