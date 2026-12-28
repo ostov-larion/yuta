@@ -5,18 +5,18 @@
 theory NatCheck is
   c8 : bits[8] -> Nat = nfrom ∘ bresize ∘ <id, sz64 ∘ unit>;
   -- 2^63 built only from nmul (the 64-bit hex literal path is unreliable)
-  p14 : 1 -> Nat = nmul ∘ <c8 ∘ hex|80|, c8 ∘ hex|80|>;
-  p28 : 1 -> Nat = nmul ∘ <p14, p14>;
-  p56 : 1 -> Nat = nmul ∘ <p28, p28>;
-  a63 : 1 -> Nat = nmul ∘ <p56, c8 ∘ hex|80|>;
-  chk1 : 1 -> bits[1] = nlt ∘ <c8 ∘ hex|03|, c8 ∘ hex|05|>;
-  chk2 : 1 -> bits[1] = neq ∘ <c8 ∘ hex|06|, c8 ∘ hex|07|>;
-  chk3 : 1 -> bits[1] = neq ∘ <nsucc ∘ c8 ∘ hex|06|, c8 ∘ hex|08|>;
-  chk4 : 1 -> bits[1] = neq ∘ <npred ∘ c8 ∘ hex|06|, c8 ∘ hex|07|>;
-  chk5 : 1 -> bits[1] = neq ∘ <nsub ∘ <c8 ∘ hex|05|, c8 ∘ hex|03|>, c8 ∘ hex|01|>;
-  chk6 : 1 -> bits[1] = neq ∘ <nmul ∘ <c8 ∘ hex|06|, c8 ∘ hex|07|>, c8 ∘ hex|02|>;
-  chk7 : 1 -> bits[1] = nlt ∘ <a63, a63 + a63>;
-  chk8 : 1 -> bits[1] = neq ∘ <nsub ∘ <c8 ∘ hex|03|, c8 ∘ hex|05|>, c8 ∘ hex|01|>;
+  p14 : 1 -> Nat = (c8 ∘ hex|80|) * (c8 ∘ hex|80|);
+  p28 : 1 -> Nat = (p14) * (p14);
+  p56 : 1 -> Nat = (p28) * (p28);
+  a63 : 1 -> Nat = (p56) * (c8 ∘ hex|80|);
+  chk1 : 1 -> bits[1] = (c8 ∘ hex|03|) < (c8 ∘ hex|05|);
+  chk2 : 1 -> bits[1] = (c8 ∘ hex|06|) ≠ (c8 ∘ hex|07|);
+  chk3 : 1 -> bits[1] = (#succ (c8 ∘ hex|06|)) ≠ (c8 ∘ hex|08|);
+  chk4 : 1 -> bits[1] = (#pred (c8 ∘ hex|06|)) ≠ (c8 ∘ hex|07|);
+  chk5 : 1 -> bits[1] = ((c8 ∘ hex|05|) - (c8 ∘ hex|03|)) ≠ (c8 ∘ hex|01|);
+  chk6 : 1 -> bits[1] = ((c8 ∘ hex|06|) * (c8 ∘ hex|07|)) ≠ (c8 ∘ hex|02|);
+  chk7 : 1 -> bits[1] = (a63) < (a63 + a63);
+  chk8 : 1 -> bits[1] = ((c8 ∘ hex|03|) - (c8 ∘ hex|05|)) ≠ (c8 ∘ hex|01|);
   byteN : bits[1] -> bits[8] = badd ∘ <hex|58|, bresize ∘ <id, sz8v ∘ unit>>;
   s0 : 1 -> outlet[stdout] = stdout ∘ tt;
   s1 : 1 -> outlet[stdout] = put ∘ <s0, byteN chk1>;

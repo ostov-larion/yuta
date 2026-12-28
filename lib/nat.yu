@@ -23,6 +23,13 @@ theory NAT is
   nmul : Nat * Nat -> Nat;
   neq : Nat * Nat -> bits[1];
   nlt : Nat * Nat -> bits[1];
+  -- infix/prefix notation over the primitives above
+  _-_ : Nat -> Nat -> Nat = curry ∘ nsub;
+  _*_ : Nat -> Nat -> Nat = curry ∘ nmul;
+  _≠_ : Nat -> Nat -> bits[1] = curry ∘ neq;
+  _<_ : Nat -> Nat -> bits[1] = curry ∘ nlt;
+  #succ_ : Nat -> Nat = nsucc;
+  #pred_ : Nat -> Nat = npred;
   nfrom : bits[64] -> Nat;
   nto : Nat -> bits[64];
   nbitlen : Nat -> bits[64];
