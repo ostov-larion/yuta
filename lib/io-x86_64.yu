@@ -1,0 +1,117 @@
+-- lib/io-x86_64.yu -- IO combinators in ASM (read/write syscalls, 1 byte).
+-- Channel block = [fd].  get returns <inl byte | inr unit(eof), channel'>.
+impl IO for x86_64 is
+  stdin : 1 -> inlet[stdin] = asm|
+    mov edi, 0
+    push rdi
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    ret
+  |;
+  stdout : 1 -> outlet[stdout] = asm|
+    mov edi, 1
+    push rdi
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    ret
+  |;
+  stderr : 1 -> outlet[stderr] = asm|
+    mov edi, 2
+    push rdi
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    ret
+  |;
+  get : inlet[t] -> (bits[8] + 1) * inlet[t] = asm|
+    mov rcx, [rax]
+    push rcx
+    sub rsp, 16
+    mov rdi, rcx
+    mov rsi, rsp
+    mov edx, 1
+    xor eax, eax
+    syscall
+    cmp rax, 1
+    je gethave_%uuid
+    mov rdi, 16
+    call __yuta_alloc
+    mov qword ptr [rax], 1
+    lea rcx, [rip+__yuta_unit]
+    mov [rax+8], rcx
+    push rax
+    mov rcx, [rsp+24]
+    push rcx
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    push rax
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax+8], rcx
+    pop rcx
+    mov [rax], rcx
+    add rsp, 16
+    add rsp, 8
+    ret
+    gethave_%uuid:
+    movzx rcx, byte ptr [rsp]
+    push rcx
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov qword ptr [rax], 8
+    mov [rax+8], rcx
+    push rax
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov qword ptr [rax], 0
+    mov [rax+8], rcx
+    push rax
+    mov rcx, [rsp+24]
+    push rcx
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    push rax
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax+8], rcx
+    pop rcx
+    mov [rax], rcx
+    add rsp, 16
+    add rsp, 8
+    ret
+  |;
+  put : (outlet[t] * bits[8]) -> outlet[t] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov r8, [rcx]
+    movzx rax, byte ptr [rdx+8]
+    push r8
+    sub rsp, 8
+    mov [rsp], al
+    mov rsi, rsp
+    mov rdi, [rcx]
+    mov edx, 1
+    mov eax, 1
+    syscall
+    add rsp, 8
+    pop rcx
+    push rcx
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    ret
+  |;

@@ -1,0 +1,441 @@
+-- lib/bits-x86_64.yu -- bits operations in ASM (block = [size, word]).
+impl BITS for x86_64 is
+  badd : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    add rax, [rdx+8]
+    mov r8, [rcx]
+    test r8, r8
+    jne mask_%uuid
+    xor eax, eax
+    jmp store_%uuid
+    mask_%uuid:
+    cmp r8, 64
+    jae store_%uuid
+    mov rcx, 64
+    sub rcx, r8
+    mov r9, -1
+    shr r9, cl
+    and rax, r9
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  bsub : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    sub rax, [rdx+8]
+    mov r8, [rcx]
+    test r8, r8
+    jne mask_%uuid
+    xor eax, eax
+    jmp store_%uuid
+    mask_%uuid:
+    cmp r8, 64
+    jae store_%uuid
+    mov rcx, 64
+    sub rcx, r8
+    mov r9, -1
+    shr r9, cl
+    and rax, r9
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  bmul : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    imul rax, [rdx+8]
+    mov r8, [rcx]
+    test r8, r8
+    jne mask_%uuid
+    xor eax, eax
+    jmp store_%uuid
+    mask_%uuid:
+    cmp r8, 64
+    jae store_%uuid
+    mov rcx, 64
+    sub rcx, r8
+    mov r9, -1
+    shr r9, cl
+    and rax, r9
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  band : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    and rax, [rdx+8]
+    mov r8, [rcx]
+    test r8, r8
+    jne mask_%uuid
+    xor eax, eax
+    jmp store_%uuid
+    mask_%uuid:
+    cmp r8, 64
+    jae store_%uuid
+    mov rcx, 64
+    sub rcx, r8
+    mov r9, -1
+    shr r9, cl
+    and rax, r9
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  bor : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    or rax, [rdx+8]
+    mov r8, [rcx]
+    test r8, r8
+    jne mask_%uuid
+    xor eax, eax
+    jmp store_%uuid
+    mask_%uuid:
+    cmp r8, 64
+    jae store_%uuid
+    mov rcx, 64
+    sub rcx, r8
+    mov r9, -1
+    shr r9, cl
+    and rax, r9
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  bxor : bits[n] * bits[n] -> bits[n] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    xor rax, [rdx+8]
+    mov r8, [rcx]
+    test r8, r8
+    jne mask_%uuid
+    xor eax, eax
+    jmp store_%uuid
+    mask_%uuid:
+    cmp r8, 64
+    jae store_%uuid
+    mov rcx, 64
+    sub rcx, r8
+    mov r9, -1
+    shr r9, cl
+    and rax, r9
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  bnot : bits[n] -> bits[n] = asm|
+    mov rcx, [rax]
+    mov rax, [rax+8]
+    not rax
+    mov r8, [rcx]
+    test r8, r8
+    jne mask_%uuid
+    xor eax, eax
+    jmp store_%uuid
+    mask_%uuid:
+    cmp r8, 64
+    jae store_%uuid
+    mov rcx, 64
+    sub rcx, r8
+    mov r9, -1
+    shr r9, cl
+    and rax, r9
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  beq : bits[n] * bits[n] -> bits[1] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    cmp rax, [rdx+8]
+    sete dl
+    movzx rax, dl
+    mov r8, 1
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  blt : bits[n] * bits[n] -> bits[1] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    cmp rax, [rdx+8]
+    setb dl
+    movzx rax, dl
+    mov r8, 1
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  bcat : bits[n] * bits[m] -> bits[n + m] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov r8, [rcx]
+    add r8, [rdx]
+    mov rax, [rcx+8]
+    cmp qword ptr [rdx], 64
+    jae low_%uuid
+    mov rcx, [rdx]
+    shl rax, cl
+    or rax, [rdx+8]
+    jmp store_%uuid
+    low_%uuid:
+    mov rax, [rdx+8]
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  bbyte : bits[n] * bits[64] -> bits[8] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    mov rcx, [rdx+8]
+    cmp rcx, 8
+    jae zero_%uuid
+    shl rcx, 3
+    shr rax, cl
+    and rax, 255
+    mov r8, 8
+    jmp store_%uuid
+    zero_%uuid:
+    xor eax, eax
+    mov r8, 8
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  blen : bits[n] -> bits[64] = asm|
+    mov rax, [rax]
+    mov r8, 64
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  bsr : bits[n] * bits[64] -> bits[n] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    mov r8, [rcx]
+    mov rcx, [rdx+8]
+    cmp rcx, 64
+    jae zero_%uuid
+    shr rax, cl
+    jmp mask_%uuid
+    zero_%uuid:
+    xor eax, eax
+    jmp mask_%uuid
+    test r8, r8
+    jne mask_%uuid
+    xor eax, eax
+    jmp store_%uuid
+    mask_%uuid:
+    cmp r8, 64
+    jae store_%uuid
+    mov rcx, 64
+    sub rcx, r8
+    mov r9, -1
+    shr r9, cl
+    and rax, r9
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  bshl : bits[n] * bits[64] -> bits[n] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    mov r8, [rcx]
+    mov rcx, [rdx+8]
+    cmp rcx, 64
+    jae zero_%uuid
+    shl rax, cl
+    jmp mask_%uuid
+    zero_%uuid:
+    xor eax, eax
+    jmp mask_%uuid
+    test r8, r8
+    jne mask_%uuid
+    xor eax, eax
+    jmp store_%uuid
+    mask_%uuid:
+    cmp r8, 64
+    jae store_%uuid
+    mov rcx, 64
+    sub rcx, r8
+    mov r9, -1
+    shr r9, cl
+    and rax, r9
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  bsum : bits[1] -> 1 + 1 = asm|
+    mov rcx, [rax+8]
+    mov rdi, 16
+    call __yuta_alloc
+    mov [rax], rcx
+    lea rcx, [rip+__yuta_unit]
+    mov [rax+8], rcx
+    ret
+  |;
+  bconst : bits[64] * bits[64] -> bits[m] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov r8, [rcx+8]
+    mov rax, [rdx+8]
+    test r8, r8
+    jne mask_%uuid
+    xor eax, eax
+    jmp store_%uuid
+    mask_%uuid:
+    cmp r8, 64
+    jae store_%uuid
+    mov rcx, 64
+    sub rcx, r8
+    mov r9, -1
+    shr r9, cl
+    and rax, r9
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;
+  bresize : bits[n] * bits[64] -> bits[m] = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov rax, [rcx+8]
+    mov r8, [rdx+8]
+    test r8, r8
+    jne mask_%uuid
+    xor eax, eax
+    jmp store_%uuid
+    mask_%uuid:
+    cmp r8, 64
+    jae store_%uuid
+    mov rcx, 64
+    sub rcx, r8
+    mov r9, -1
+    shr r9, cl
+    and rax, r9
+    store_%uuid:
+    push rax
+    push r8
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov [rax+8], rcx
+    ret
+  |;

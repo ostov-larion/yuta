@@ -1,0 +1,5 @@
+theory RatCheck is
+  okB : bits[1] = band ∘ <beq ∘ <fst ∘ rat|10/4|, hex|000000000000000A| ∘ unit>, beq ∘ <snd ∘ rat|10/4|, hex|0000000000000004| ∘ unit>>;
+  yn : bits[1] -> bits[8] = [utf-8|N|, utf-8|Y|] ∘ bsum;
+  mrat : 1 -> outlet[stdout] = put ∘ <stdout ∘ tt, yn ∘ okB>;
+main is mrat

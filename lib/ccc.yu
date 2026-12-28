@@ -1,0 +1,20 @@
+-- lib/ccc.yu -- the bicartesian-closed core as a library theory.
+-- The compiler knows none of these names; a program loads this file
+-- (plus an arch impl) explicitly.  All definitions are point-free
+-- morphisms: no binders, no lambdas anywhere in the language.
+theory CCC is
+  id : A -> A;
+  fst : (A * B) -> A;
+  snd : (A * B) -> B;
+  inl : A -> A + B;
+  inr : B -> A + B;
+  case : ((A -> C) * (B -> C)) -> ((A + B) -> C);
+  apply : ((A -> B) * A) -> B;
+  curry : ((A * B) -> C) -> A -> B -> C;
+  unit : A -> 1;
+  void : 0 -> A;
+  fix : ((A -> B) -> (A -> B)) -> A -> B;
+  transport : Path A -> A;
+  cases : (((A * B) -> C) * ((A * D) -> C)) * (A * (B + D)) -> C;
+  tt : 1 = unit ∘ id;
+  swap : A * B -> B * A = <snd, fst>;

@@ -1,0 +1,175 @@
+-- lib/ccc-x86_64.yu -- CCC combinators reduced to x86-64 ASM.
+-- ABI: closure = [code, env]; argument in rax, env in rdi, result in rax.
+-- __yuta_alloc(rdi=size) -> rax, clobbers rax/rdi/r8 only.
+impl CCC for x86_64 is
+  id : A -> A = asm| ret |;
+  fst : (A * B) -> A = asm|
+    mov rax, [rax]
+    ret
+  |;
+  snd : (A * B) -> B = asm|
+    mov rax, [rax+8]
+    ret
+  |;
+  inl : A -> A + B = asm|
+    mov rcx, rax
+    mov rdi, 16
+    call __yuta_alloc
+    mov qword ptr [rax], 0
+    mov [rax+8], rcx
+    ret
+  |;
+  inr : B -> A + B = asm|
+    mov rcx, rax
+    mov rdi, 16
+    call __yuta_alloc
+    mov qword ptr [rax], 1
+    mov [rax+8], rcx
+    ret
+  |;
+  case : ((A -> C) * (B -> C)) -> ((A + B) -> C) = asm|
+    push rax
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    lea rdx, [rip+casewrap_%uuid]
+    mov [rax], rdx
+    mov [rax+8], rcx
+    ret
+    .p2align 4
+    casewrap_%uuid:
+    mov r8, [rax+8]
+    cmp qword ptr [rax], 0
+    je caseleft_%uuid
+    mov rcx, [rdi+8]
+    jmp caseapply_%uuid
+    caseleft_%uuid:
+    mov rcx, [rdi]
+    caseapply_%uuid:
+    mov rdi, [rcx+8]
+    mov rax, r8
+    mov rcx, [rcx]
+    jmp rcx
+  |;
+  apply : ((A -> B) * A) -> B = asm|
+    mov rcx, [rax]
+    mov rdi, [rcx+8]
+    mov rax, [rax+8]
+    mov rcx, [rcx]
+    jmp rcx
+  |;
+  curry : ((A * B) -> C) -> A -> B -> C = asm|
+    push rax
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    lea rdx, [rip+curry1_%uuid]
+    mov [rax], rdx
+    mov [rax+8], rcx
+    ret
+    .p2align 4
+    curry1_%uuid:
+    push rdi
+    push rax
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax+8], rcx
+    pop rcx
+    mov [rax], rcx
+    push rax
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    lea rdx, [rip+curry2_%uuid]
+    mov [rax], rdx
+    mov [rax+8], rcx
+    ret
+    .p2align 4
+    curry2_%uuid:
+    mov rcx, [rdi]
+    mov r9, [rdi+8]
+    push rcx
+    push rax
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax+8], rcx
+    pop rcx
+    mov [rax], r9
+    mov rdi, [rcx+8]
+    mov rcx, [rcx]
+    jmp rcx
+  |;
+  unit : A -> 1 = asm|
+    lea rax, [rip+__yuta_unit]
+    ret
+  |;
+  void : 0 -> A = asm|
+    mov edi, 99
+    mov eax, 60
+    syscall
+  |;
+  fix : ((A -> B) -> (A -> B)) -> A -> B = asm|
+    push rax
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    lea rdx, [rip+fixwrap_%uuid]
+    mov [rax], rdx
+    mov [rax+8], rcx
+    ret
+    .p2align 4
+    fixwrap_%uuid:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rax
+    mov rdi, 16
+    call __yuta_alloc
+    lea rcx, [rip+fixwrap_%uuid]
+    mov [rax], rcx
+    mov [rax+8], rbx
+    mov r13, rax
+    mov rdi, [rbx+8]
+    mov rcx, [rbx]
+    mov rax, r13
+    call rcx
+    mov rcx, rax
+    mov rdi, [rcx+8]
+    mov rax, r12
+    mov rcx, [rcx]
+    pop r13
+    pop r12
+    pop rbx
+    jmp rcx
+  |;
+  transport : Path A -> A = asm| ret |;
+  cases : (((A * B) -> C) * ((A * D) -> C)) * (A * (B + D)) -> C = asm|
+    mov rcx, [rax]
+    mov rdx, [rax+8]
+    mov r8, [rdx]
+    mov r9, [rdx+8]
+    cmp qword ptr [r9], 0
+    je casesleft_%uuid
+    mov rcx, [rcx+8]
+    jmp casesdo_%uuid
+    casesleft_%uuid:
+    mov rcx, [rcx]
+    casesdo_%uuid:
+    push rcx
+    push r8
+    mov rax, [r9+8]
+    push rax
+    mov rdi, 16
+    call __yuta_alloc
+    pop rcx
+    mov [rax+8], rcx
+    pop rcx
+    mov [rax], rcx
+    pop rcx
+    mov rdi, [rcx+8]
+    mov rcx, [rcx]
+    jmp rcx
+  |;

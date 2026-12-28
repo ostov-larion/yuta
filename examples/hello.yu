@@ -1,0 +1,31 @@
+-- examples/hello.yu -- prints "Hi!\n" to stdout.
+-- Point-free throughout: no binders, no lambdas.  Recursion is the
+-- fix combinator; dispatch is cases/bsum; the affine outlet[stdout]
+-- channel is threaded through the loop state (old channel consumed
+-- by put, fresh one carried on).
+-- State = (rec * (val * (idx * (nbytes * chan)))) where
+--   val    : bits[64] being printed (first byte = least significant)
+--   idx    : next byte index (0, 1, 2, ...)
+--   nbytes : byte count (loop ends when idx == nbytes)
+--   chan   : outlet[stdout]
+theory Hello is
+  valOf : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> bits[64] = fst ∘ snd;
+  idxOf : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> bits[64] = fst ∘ snd ∘ snd;
+  nbOf : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> bits[64] = fst ∘ snd ∘ snd ∘ snd;
+  chanOf : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> outlet[stdout] = snd ∘ snd ∘ snd ∘ snd;
+  pack : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> (((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) + ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout]))) =
+    cases ∘ <<inl ∘ fst, inr ∘ fst>, <id, bsum ∘ beq ∘ <idxOf, nbOf>>>;
+  idxPlus : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> bits[64] = badd ∘ <idxOf, one64 ∘ unit>;
+  byteOf : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> bits[8] = bbyte ∘ <valOf, idxOf>;
+  newChan : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> outlet[stdout] = put ∘ <chanOf, byteOf>;
+  nextSt : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) = <fst, <valOf, <idxPlus, <nbOf, newChan>>>>;
+  doneB : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> outlet[stdout] = chanOf;
+  moreB : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> outlet[stdout] = apply ∘ nextSt;
+  -- pack tags: inl = still printing (idx != nbytes), inr = finished (idx == nbytes)
+  body : ((bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) * (bits[64] * bits[64] * bits[64] * outlet[stdout])) -> outlet[stdout] = [moreB, doneB] ∘ pack;
+  stepF : (bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) -> (bits[64] * bits[64] * bits[64] * outlet[stdout] -> outlet[stdout]) = curry ∘ body;
+  loop : (bits[64] * bits[64] * bits[64] * outlet[stdout]) -> outlet[stdout] = fix ∘ stepF;
+  initState : (bits[64] * bits[64]) -> (bits[64] * bits[64] * bits[64] * outlet[stdout]) = <fst, <zero64 ∘ unit, <snd, stdout ∘ tt>>>;
+  printb : (bits[64] * bits[64]) -> outlet[stdout] = loop ∘ initState;
+  greet : 1 -> outlet[stdout] = printb ∘ <bresize ∘ <bcat ∘ <hex|0A|, utf-8|Hi!|>, sz64 ∘ unit>, four64 ∘ unit>;
+main is greet
