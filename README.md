@@ -6,8 +6,11 @@ coproducts, exponentials), augmented for practical computing with:
 
 - `bits[size]` — machine bits with dependent sizes,
 - `inlet[tag]` / `outlet[tag]` — affinetyped I/O channels,
-- cubical-flavoured dependent indices (`Path A`, `forall (n : nat). ...`,
-  `(t : tag) -> ...`, `%len`) checked by unification.
+- cubical types — path types, interval abstraction/application, universe
+  paths with structural type families and `transport` that reduces
+  through products, sums and functions,
+- dependent indices (`El N`, `forall (n : nat). ...`, `(t : tag) -> ...`,
+  `%len`) checked by unification.
 
 The compiler is a single C11 file (`src/yuta.c`, no dependencies beyond
 libc). **The compiler knows no combinator names**: `id`, `fst`, `inl`,
@@ -115,7 +118,11 @@ A -> B                   function (morphism) type
 bits[n]                  n machine bits, n <= 64 at runtime; n is a
                          dependent nat expression (8, n + 4, n * 8, %len)
 inlet[tag], outlet[tag]  affine I/O channels; get/put thread them
+I                        the interval (i0, i1 : I)
 Path A                   cubical path type (i0/i1/transport in lib CCC)
+Path A a b               path between two term endpoints
+Path U A B               universe path between two type values
+U                        universe of type values (type(T), typrod, ...)
 forall (n : nat). T      dependent nat binder
 (t : tag) -> T           dependent tag binder     (sugar: forall (t : tag). T)
 %t                       "any type" hole, in signatures
@@ -126,6 +133,45 @@ Types are checked by unification. Size indices unify by affine forms
 rigid inside the signature. Channel-typed binders are affine: a
 channel value may be consumed at most once — thread it (`get`/`put`
 return the fresh channel).
+
+### Cubical layer
+
+Paths are first-class values of a path type.  Inside a path abstraction
+`<i> t` the interval variable `i : I` is a surface binder (the only
+binder in the language); `p @ i` applies a path or an interval function
+to a point:
+
+```text
+p : Path bits[8] a b = <i> f;      -- f : I -> bits[8], endpoints checked
+q : bits[8]          = p @ i0;
+r : Path bits[8] a a = refl a;     -- reflexive (term) path
+```
+
+A path type whose carrier is `U` is a *universe path*: a family of
+types over the interval.  Its body must compute to a type at both
+endpoints.  Types are built from the `type(...)` literal and the
+structural type formers `typrod`, `tysum`, `tyarrow` (declared in
+`lib/ccc.yu` as `U * U -> U`), so the family may depend on `i`:
+
+```text
+  q : Path U bits[8] bits[8] = refl;
+  p : Path U (bits[8] * bits[8]) (bits[8] * bits[8])
+    = <i> typrod <q @ i, type(bits[8])>;          -- interval-dependent
+  c : Path U (bits[8] * bits[8]) (bits[8] * bits[8])
+    = <i> typrod <type(bits[8]), type(bits[8])>;  -- constant family
+```
+
+`transport : Path U A B -> A -> B` reduces to a morphism whenever the
+path is computable: `refl`, a constant type family (the identity), or a
+structural family, in which case transport is built componentwise —
+through products (`<tA ∘ fst, tB ∘ snd>`), sums (case on the tag,
+re-inject with `inl`/`inr`) and function types (contravariantly in the
+domain) — and follows nested universe paths.  Type values are strictly
+compile-time: they are erased before code generation, and trying to
+emit one (or a type former) is an error, never a silent unit.
+
+`make test` covers the structural transport paths in
+`tests/transport-struct-*-check.yu`.
 
 ## Literals: `TAG|raw|` and `asm|...|`
 
@@ -153,7 +199,7 @@ replaced by a fresh number, for generating unique local labels
 
 | file | contents |
 |---|---|
-| `lib/ccc.yu`, `lib/ccc-x86_64.yu` | bicartesian-closed combinators (`id fst snd inl inr case apply curry fix unit void transport cases` …), theory + ASM implementations |
+| `lib/ccc.yu`, `lib/ccc-x86_64.yu` | bicartesian-closed combinators (`id fst snd inl inr case apply curry fix unit void transport cases` …) and the compile-time type formers `typrod tysum tyarrow`, theory + ASM implementations |
 | `lib/bits.yu`, `lib/bits-x86_64.yu` | `bits[n]` arithmetic, shifts, concat, byte extraction, size-as-value helpers |
 | `lib/io.yu`, `lib/io-x86_64.yu` | `get`, `put`, `stdin`, `stdout`, `stderr` on `inlet`/`outlet` |
 | `lib/elaborates.yu` | `utf-8`, `hex`, `rat` literal elaborations |
@@ -161,9 +207,12 @@ replaced by a fresh number, for generating unique local labels
 Primitive combinators in an `impl` layer reduce to `asm|...|` strings
 (e.g. `inr` builds a `[tag=1, payload]` block). The compiler core only
 provides: a scannerless parser, elaborate folding, the point-free
-checker, acyclicity/affine/reachability checks, and printing of the
-architecture-neutral assembly skeleton between the backend library's
-`header`/`footer` layers.
+checker, acyclicity/affine/reachability checks, cubical normalisation
+(the CCC identities `id`/`fst`/`snd`/`apply`/`curry`, `transport` and
+the type formers `typrod`/`tysum`/`tyarrow` are recognised by name so
+that paths reduce away), and printing of the architecture-neutral
+assembly skeleton between the backend library's `header`/`footer`
+layers.
 
 **Representation — there is no runtime.** `bits[n]` values are plain
 machine integers in registers/stack slots, always masked to n bits
@@ -185,7 +234,9 @@ elaborate stays acyclic.
   channel state, dispatch with `cases`/`bsum`, bytes via `bbyte`.
 - `examples/echo.yu` — stdin→stdout copier; `get` threaded once
   through a pairing let-binding.
-- `make test` — builds and runs both examples plus `tests/rat-check.yu`
+- `examples/cubical.yu` — structural universe paths: transport through a
+  product family and through a function family.
+- `make test` — builds and runs the examples plus `tests/rat-check.yu`
   (numerator/denominator of `rat|10/4|`), an arithmetic check, and
   negative tests (recursive definition, unknown combinator, type
   mismatch must be rejected).
@@ -199,10 +250,17 @@ elaborate stays acyclic.
   `bits[64]` arithmetic wraps naturally).
 - Dependent application is limited to nat/tag binders; dependent
   function *values* cannot be composed freely.
-- Cubical support is partial: reflexive and constant structural
-  universe paths can reduce, but general transport and full cubical
-  semantics are not implemented. Remaining opaque cubical values are
-  rejected at compile time instead of being silently emitted as unit.
+- Cubical support covers path types, path abstraction/application,
+  universe paths with structural type families (products, sums, function
+  types, nested paths) and transport along them.  The interval has no
+  algebraic structure (no `~`, `∧`, `∨`), there is no composition/filling
+  (`hcomp`) and no univalence.  Transport along an opaque path is a
+  compile-time error, and every remaining opaque cubical value is
+  rejected instead of being silently emitted as unit.
+- Because type values cannot mention terms, a computable type family is
+  definitionally constant, so transport is homotopically trivial: it
+  computes the structural map, which is the identity on the runtime
+  representation.
 - Affine checking applies to channel-headed binders; the threading
   discipline (`get`/`put` return fresh channels) is the intended use.
 - `header`/`footer` asm text is emitted verbatim (plus `%uuid`).

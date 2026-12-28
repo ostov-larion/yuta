@@ -45,6 +45,7 @@ printf 'Hello, yuta!' > "$TMP/echo.in"
 run_prog hello examples/hello.yu 'Hi!\n'
 run_prog echo examples/echo.yu "Hello, yuta!" "$TMP/echo.in"
 run_prog rat tests/rat-check.yu "Y"
+run_prog cubical_example examples/cubical.yu "Oc"
 
 cat > "$TMP/arith.yu" <<'YUEOF'
 theory Arith is
@@ -96,6 +97,10 @@ run_prog transport_function tests/transport-function-check.yu "1"
 run_prog transport_universe tests/transport-universe-check.yu "1"
 run_prog transport_curry tests/transport-curry-check.yu "c"
 run_prog transport_alias tests/transport-alias-check.yu "1"
+run_prog transport_struct_product tests/transport-struct-product-check.yu "BC"
+run_prog transport_struct_arrow tests/transport-struct-arrow-check.yu "c"
+run_prog transport_struct_sum tests/transport-struct-sum-check.yu "R"
+run_prog transport_struct_nested tests/transport-struct-nested-check.yu "9"
 
 cat > "$TMP/path_boundary.yu" <<'YUEOF'
 theory Bad is
@@ -151,6 +156,37 @@ impl P for x86_64 is
 main is q
 YUEOF
 must_fail path_opaque "$TMP/path_opaque.yu" "path_opaque.yu:6:19: error: cannot eliminate an opaque path at runtime"
+
+cat > "$TMP/struct_endpoint_mismatch.yu" <<'YUEOF'
+theory Bad is
+  p : Path U (bits[8] * bits[8]) bits[8] = <i> typrod <type(bits[8]), type(bits[16])>;
+main is tt
+YUEOF
+must_fail struct_endpoint_mismatch "$TMP/struct_endpoint_mismatch.yu" "universe path left endpoint"
+
+cat > "$TMP/struct_opaque_leaf.yu" <<'YUEOF'
+theory SO is
+  q : Path U bits[8] bits[8];
+  p : Path U (bits[8] * bits[8]) (bits[8] * bits[8]) = <i> typrod <q @ i, type(bits[8])>;
+impl SO for x86_64 is
+  q : Path U bits[8] bits[8] = asm| ret |;
+main is tt
+YUEOF
+must_fail struct_opaque_leaf "$TMP/struct_opaque_leaf.yu" "universe path body must compute to a type"
+
+cat > "$TMP/type_former_runtime.yu" <<'YUEOF'
+main is typrod ∘ <type(bits[8]), type(bits[8])>
+YUEOF
+must_fail type_former_runtime "$TMP/type_former_runtime.yu" "compile-time only"
+
+cat > "$TMP/universe_value_runtime.yu" <<'YUEOF'
+theory UV is
+  q : Path U bits[8] bits[8] = refl;
+  p : Path U (bits[8] * bits[8]) (bits[8] * bits[8]) = <i> typrod <q @ i, type(bits[8])>;
+  u : U = p @ i0;
+main is u
+YUEOF
+must_fail universe_value_runtime "$TMP/universe_value_runtime.yu" "exist only for the checker"
 
 cat > "$TMP/el_mismatch.yu" <<'YUEOF'
 theory Bad is

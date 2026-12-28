@@ -1,0 +1,23 @@
+-- examples/cubical.yu -- cubical type values and structural transport.
+-- A universe path is a family of types over the interval.  Its body is
+-- built from type(...) and the structural type formers typrod/tysum/
+-- tyarrow, so it may mention the interval variable; transport then
+-- reduces componentwise.  Prints "Oc": 'O' through a product family
+-- and 'c' through a function family ('3' + '0' = 0x63).
+theory Cubical is
+  -- a reflexive path between bytes (both endpoints are bits[8])
+  q : Path U bits[8] bits[8] = refl;
+  -- a product family that really depends on the interval variable
+  pprod : Path U (bits[8] * bits[8]) (bits[8] * bits[8])
+        = <i> typrod <q @ i, type(bits[8])>;
+  -- transport through the product rebuilds the pair: <tA ∘ fst, tB ∘ snd>
+  tprod : (bits[8] * bits[8]) -> (bits[8] * bits[8]) = transport ∘ pprod;
+  -- a function family; transport rebuilds the function and transports its
+  -- domain backwards (contravariance)
+  parrow : Path U ((bits[8] * bits[8]) -> bits[8]) ((bits[8] * bits[8]) -> bits[8])
+         = <i> tyarrow <typrod <type(bits[8]), type(bits[8])>, q @ i>;
+  tarrow : ((bits[8] * bits[8]) -> bits[8]) -> ((bits[8] * bits[8]) -> bits[8])
+         = transport ∘ parrow;
+  -- the transported addition applied to '3' and '0': 0x33 + 0x30 = 'c'
+  c : bits[8] = apply ∘ <apply ∘ <tarrow, badd>, <utf-8|3|, utf-8|0|>>;
+main is put ∘ <put ∘ <stdout ∘ tt, fst ∘ apply ∘ <tprod, <utf-8|O|, utf-8|B|>>>, c>

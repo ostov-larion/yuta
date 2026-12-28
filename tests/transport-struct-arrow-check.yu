@@ -1,0 +1,10 @@
+-- Stage C: structural transport through a function type.  The transported
+-- function is rebuilt as  g y = transport B (f (transport A' y))  with the
+-- domain transported backwards; '1' + '2' = 'c'.  Expected stdout: "c".
+theory TransportStructArrowCheck is
+  q : Path U bits[8] bits[8] = refl;
+  p : Path U ((bits[8] * bits[8]) -> bits[8]) ((bits[8] * bits[8]) -> bits[8])
+     = <i> tyarrow <typrod <type(bits[8]), type(bits[8])>, q @ i>;
+  t : ((bits[8] * bits[8]) -> bits[8]) -> ((bits[8] * bits[8]) -> bits[8])
+     = transport ∘ p;
+main is put ∘ <stdout ∘ tt, apply ∘ <apply ∘ <t, badd>, <utf-8|1|, utf-8|2|>>>

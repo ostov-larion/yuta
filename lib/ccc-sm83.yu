@@ -403,6 +403,10 @@ impl CCC for sm83 is
     ret
   |;
   transport : Path U A B -> A -> B = asm| ret |;
+  -- Compile-time type formers (never executed; see lib/ccc.yu).
+  typrod : U * U -> U = asm| ret |;
+  tysum : U * U -> U = asm| ret |;
+  tyarrow : U * U -> U = asm| ret |;
   cases : (((A * B) -> C) * ((A * D) -> C)) * (A * (B + D)) -> C = asm|
     ld a,(hl)
     inc hl

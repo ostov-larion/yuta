@@ -140,6 +140,12 @@ impl CCC for x86_64 is
     jmp rcx
   |;
   transport : Path U A B -> A -> B = asm| ret |;
+  -- Compile-time type formers.  The bodies exist so that the declarations
+  -- have an implementation, but a type value is reduced by the compiler
+  -- (typrod/tysum/tyarrow are never reached at runtime).
+  typrod : U * U -> U = asm| ret |;
+  tysum : U * U -> U = asm| ret |;
+  tyarrow : U * U -> U = asm| ret |;
   cases : (((A * B) -> C) * ((A * D) -> C)) * (A * (B + D)) -> C = asm|
     mov rcx, [rax]
     mov rdx, [rax+8]

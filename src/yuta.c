@@ -1552,7 +1552,12 @@ static int schemesAlphaEqual(Ty *a,Ty *b){ PtrMap tm,nm,gm; memset(&tm,0,sizeof 
 
 /* --------------------------------------------------------------- core AST */
 enum { C_VAR, C_CONST, C_ASM, C_BITSCONST, C_LAM, C_APP, C_COMP, C_PAIR, C_CASE, C_UNIT,
-       C_I0, C_I1, C_PATHLAM, C_PATHAPP, C_REFL, C_TYPE };
+       C_I0, C_I1, C_PATHLAM, C_PATHAPP, C_REFL, C_TYPE,
+       /* structural type values: a term of type U that denotes a type
+          former applied to further type values.  These only appear inside
+          cubical type families (e.g. `<i> typrod <p @ i, type(bits[8])>`)
+          and are always reduced away before code generation. */
+       C_TYPROD, C_TYSUM, C_TYARROW };
 typedef struct BinderInfo {
   char *name; Ty *type; NatVar *nat; TagVar *tag;
   int isNat,isTag; /* binder used at nat/tag sort */
@@ -1677,6 +1682,29 @@ static Core *makeTypeValue(Ty *t,int line,int col){
   Core *r=mkCore(C_TYPE,line,col);
   r->typeValue=t; r->type=tyUniverse(); return r;
 }
+static Ty *typeValueOfCore(Core *e,int *ok);
+static Core *reducePathApplication(Core *e);
+static int coreOccursBinder(Core *e,int bid);
+/* Cubical type formers are CCC library combinators (typrod/tysum/tyarrow)
+   that build type values compositionally, so that the body of a universe
+   path can depend on the interval variable: `<i> typrod <p @ i, type(bits[8])>`.
+   Like `transport`, they are recognised by name and theory; they have no
+   runtime representation and must be reduced inside a cubical path. */
+static int cccTypeFormerKind(Core *e){
+  if(!e||e->kind!=C_CONST) return 0;
+  const char *name=e->symName;
+  if(e->symIdx>=0&&e->symIdx<g_nSyms){
+    Symbol *s=&g_syms[e->symIdx];
+    if(!s->theory||strcmp(s->theory,"CCC")!=0) return 0;
+    name=s->name;
+  } else return 0;
+  if(!name) return 0;
+  if(strcmp(name,"typrod")==0) return C_TYPROD;
+  if(strcmp(name,"tysum")==0) return C_TYSUM;
+  if(strcmp(name,"tyarrow")==0) return C_TYARROW;
+  return 0;
+}
+static int isTypeValueKind(int kind){ return kind==C_TYPE||kind==C_TYPROD||kind==C_TYSUM||kind==C_TYARROW; }
 
 /* Normalization is deliberately only for closed, point-free index terms.
    Constants and asm blocks stay opaque; in particular, a user definition
@@ -1729,8 +1757,13 @@ static Core *normCoreFuel(Core *e,int fuel){
        Core *lamX=indexSimpleLam(bx,lamY,e);
        return normCoreFuel(lamX,fuel);
      }
+     { int tk=cccTypeFormerKind(f);
+       if(tk&&x->kind==C_PAIR)
+         return normCoreFuel(coreBinary(tk,normCoreFuel(x->a,fuel),normCoreFuel(x->b,fuel),e),fuel); }
      return coreBinary(C_APP,f,x,e);
    }
+   case C_TYPROD: case C_TYSUM: case C_TYARROW:
+     return coreBinary(e->kind,normCoreFuel(e->a,fuel),normCoreFuel(e->b,fuel),e);
    case C_PATHAPP: {
      Core *f=normCoreFuel(e->a,fuel), *x=normCoreFuel(e->b,fuel);
      /* A named path definition is unfolded only when its body is a path
@@ -1795,6 +1828,7 @@ static int coreEqMapped(Core *a,Core *b,PtrMap *ab,PtrMap *ba){
    case C_UNIT: case C_I0: case C_I1: return 1;
    case C_TYPE: return typesDefEq(a->typeValue,b->typeValue);
    case C_APP: case C_COMP: case C_PAIR: case C_PATHAPP:
+   case C_TYPROD: case C_TYSUM: case C_TYARROW:
      return coreEqMapped(a->a,b->a,ab,ba)&&coreEqMapped(a->b,b->b,ab,ba);
    case C_CASE:
      return coreEqMapped(a->a,b->a,ab,ba)&&coreEqMapped(a->b,b->b,ab,ba)&&coreEqMapped(a->c,b->c,ab,ba);
@@ -1838,6 +1872,9 @@ static void prettyCore(StrBuf *b,Core *e){
    case C_PATHLAM: sb_adds(b,"<i> "); prettyCore(b,e->body); return;
    case C_REFL: sb_adds(b,"refl"); if(e->a){ sb_adds(b," "); prettyCore(b,e->a); } return;
    case C_TYPE: sb_adds(b,"type("); prettyTy(b,e->typeValue); sb_adds(b,")"); return;
+   case C_TYPROD: sb_adds(b,"typrod <"); prettyCore(b,e->a); sb_adds(b,", "); prettyCore(b,e->b); sb_adds(b,">"); return;
+   case C_TYSUM: sb_adds(b,"tysum <"); prettyCore(b,e->a); sb_adds(b,", "); prettyCore(b,e->b); sb_adds(b,">"); return;
+   case C_TYARROW: sb_adds(b,"tyarrow <"); prettyCore(b,e->a); sb_adds(b,", "); prettyCore(b,e->b); sb_adds(b,">"); return;
    default: sb_adds(b,"?"); return;
   }
 }
@@ -2650,15 +2687,19 @@ static void checkPathLam(Core *e,Ty *expected){
   checkCore(e->body,fun);
   Core *left=pathBoundaryApp(e->body,0,e), *right=pathBoundaryApp(e->body,1,e);
   if(isUniversePath(exp)){
-    Core *nl=normaliseCore(left), *nr=normaliseCore(right);
-    if(!nl||nl->kind!=C_TYPE||!nr||nr->kind!=C_TYPE)
-      DIE(e->line,e->col,"universe path body must compute to type values at both endpoints");
+    /* The body is a type family over the interval.  At each endpoint it must
+       compute to a type value: either a closed `type(...)` or a structural
+       type former (typrod/tysum/tyarrow) over computable type values. */
+    int okL=0, okR=0;
+    Ty *lt=typeValueOfCore(left,&okL), *rt=typeValueOfCore(right,&okR);
+    if(!okL||!okR)
+      DIE(e->line,e->col,"universe path body must compute to a type at both endpoints; build one from type(...) and typrod/tysum/tyarrow over computable type values");
     if(exp->typeA||exp->typeB){
       if(!exp->typeA||!exp->typeB) DIE(e->line,e->col,"incomplete universe path endpoints");
-      unifyOrDie(nl->typeValue,exp->typeA,nl,"universe path left endpoint");
-      unifyOrDie(nr->typeValue,exp->typeB,nr,"universe path right endpoint");
+      unifyOrDie(lt,exp->typeA,left,"universe path left endpoint");
+      unifyOrDie(rt,exp->typeB,right,"universe path right endpoint");
     } else {
-      exp->typeA=nl->typeValue; exp->typeB=nr->typeValue;
+      exp->typeA=lt; exp->typeB=rt;
     }
     e->type=expected; return;
   }
@@ -2865,7 +2906,8 @@ static int usageOf(Core *e,int bid){
   switch(e->kind){
    case C_VAR: return e->binderId==bid?1:0;
    case C_LAM: return binderInLam(e,bid)?0:usageOf(e->body,bid);
-   case C_APP: case C_PAIR: case C_PATHAPP: case C_COMP: return usageOf(e->a,bid)+usageOf(e->b,bid);
+   case C_APP: case C_PAIR: case C_PATHAPP: case C_COMP:
+   case C_TYPROD: case C_TYSUM: case C_TYARROW: return usageOf(e->a,bid)+usageOf(e->b,bid);
    case C_PATHLAM: return usageOf(e->body,bid);
    case C_REFL: return e->a?usageOf(e->a,bid):0;
    case C_CASE: { int u=usageOf(e->c,bid); int x=usageOf(e->a,bid), y=usageOf(e->b,bid); return u+(x>y?x:y); }
@@ -2877,7 +2919,8 @@ static int symUseOf(Core *e,int sym){
   switch(e->kind){
    case C_CONST: return e->symIdx==sym?1:0;
    case C_LAM: return symUseOf(e->body,sym);
-   case C_APP: case C_PAIR: case C_PATHAPP: case C_COMP: return symUseOf(e->a,sym)+symUseOf(e->b,sym);
+   case C_APP: case C_PAIR: case C_PATHAPP: case C_COMP:
+   case C_TYPROD: case C_TYSUM: case C_TYARROW: return symUseOf(e->a,sym)+symUseOf(e->b,sym);
    case C_PATHLAM: return symUseOf(e->body,sym);
    case C_REFL: return e->a?symUseOf(e->a,sym):0;
    case C_CASE: { int u=symUseOf(e->c,sym); int x=symUseOf(e->a,sym), y=symUseOf(e->b,sym); return u+(x>y?x:y); }
@@ -3108,21 +3151,115 @@ static int coreOccursBinder(Core *e,int bid){
   }
   return coreOccursBinder(e->a,bid)||coreOccursBinder(e->b,bid)||coreOccursBinder(e->c,bid)||coreOccursBinder(e->body,bid);
 }
-static int pathIsRefl(Core *p){
-  Core *c=pathConstructor(p,0); if(!c) return 0;
-  Ty *pt=c->type?resolveTy(c->type):NULL;
-  if(!pt&&p->kind==C_CONST&&p->symIdx>=0&&p->symIdx<g_nSyms) pt=resolveTy(g_syms[p->symIdx].scheme);
-  if(!isUniversePath(pt)||!pt->typeA||!pt->typeB) return 0;
-  if(c->kind==C_REFL) return typesDefEq(pt->typeA,pt->typeB);
-  if(c->kind!=C_PATHLAM) return 0;
-  Core *fun=c->body;
-  if(!fun||fun->kind!=C_LAM||fun->nb!=1) return 0;
-  int bid=fun->binderIds[0];
-  if(coreOccursBinder(fun->body,bid)) return 0;
-  Core *v=normaliseCore(fun->body);
-  if(!v||v->kind!=C_TYPE) return 0;
-  return typesDefEq(v->typeValue,pt->typeA)&&typesDefEq(v->typeValue,pt->typeB);
+/* Evaluate a core term of type U as a type.  The term may mention interval
+   variables; it is interpreted structurally:
+     type(T)                 -> T
+     typrod <a, b>           -> a * b            (and tysum, tyarrow)
+     p @ i                   -> unfolds the path constructor and evaluates
+   Opaque or non-computable terms are reported through *ok = 0. */
+static Ty *typeValueOfFuel(Core *e,int *ok,int fuel){
+  if(ok) *ok=0;
+  if(!e||fuel>128) return NULL;
+  Core *n=normaliseCore(e);
+  if(!n) return NULL;
+  switch(n->kind){
+   case C_TYPE: if(ok) *ok=1; return n->typeValue;
+   case C_TYPROD: case C_TYSUM: case C_TYARROW: {
+     int oa=0,ob=0;
+     Ty *a=typeValueOfFuel(n->a,&oa,fuel+1), *b=typeValueOfFuel(n->b,&ob,fuel+1);
+     if(!oa||!ob) return NULL;
+     int kind=n->kind==C_TYPROD?TY_PROD:(n->kind==C_TYSUM?TY_SUM:TY_ARROW);
+     if(ok) *ok=1;
+     return mkBin(kind,a,b);
+   }
+   case C_PATHAPP: {
+     Core *r=reducePathApplication(n);
+     if(r&&r!=n) return typeValueOfFuel(r,ok,fuel+1);
+     return NULL;
+   }
+   default: return NULL;
+  }
 }
+static Ty *typeValueOfCore(Core *e,int *ok){ return typeValueOfFuel(e,ok,0); }
+
+/* ------------------------------------------------ structural transport
+ * `transport` along a computable universe path reduces to a morphism built
+ * by structural recursion over the type family.  A family is the body of
+ * the path's interval abstraction (a term of type U that may mention the
+ * interval variable).  Direction: dir = +1 transports F(i0) -> F(i1),
+ * dir = -1 transports F(i1) -> F(i0) (needed for the contravariant side of
+ * a function type).  Returns NULL when the family is not computable; the
+ * caller then leaves `transport` in place and code generation rejects it. */
+static Core *transportRef(const char *name,Core *src){
+  Symbol *s=symFind(name);
+  if(!s) DIE(src->line,src->col,"cubical transport needs the '%s' combinator (load lib/ccc.yu)",name);
+  Core *c=mkCore(C_CONST,src->line,src->col); c->symIdx=symIndex(s); c->symName=xstrdup(name);
+  c->type=s->scheme;
+  return c;
+}
+static Core *transportApply(Core *f,Core *x,Core *src){ return coreBinary(C_APP,f,x,src); }
+static Core *transportVar(int bid,Core *src){ Core *v=mkCore(C_VAR,src->line,src->col); v->binderId=bid; return v; }
+static Core *transportLambda(int bid,Core *body,Core *src){ return indexSimpleLam(bid,body,src); }
+static Core *transportFamily(Core *fam,int dir,Core *src);
+static Core *transportAlongPath(Core *path,int dir,Core *src){
+  Core *c=pathConstructor(path,0);
+  if(!c) return NULL;                       /* opaque path */
+  if(c->kind==C_REFL){
+    if(c->a) return NULL;                   /* term-level refl, not a path in U */
+    return transportRef("id",src);          /* reflexive universe path */
+  }
+  if(c->kind!=C_PATHLAM) return NULL;
+  Core *fun=c->body;
+  if(!fun||fun->kind!=C_LAM||fun->nb!=1) return NULL;
+  int bid=fun->binderIds[0];
+  if(!coreOccursBinder(fun->body,bid)) return transportRef("id",src); /* constant family */
+  return transportFamily(fun->body,dir,src);
+}
+static Core *transportFamily(Core *fam,int dir,Core *src){
+  Core *n=normaliseCore(fam);
+  if(!n) return NULL;
+  if(getenv("YUTA_DEBUG")) fprintf(stderr,"[transport structural: family kind=%d dir=%d]\n",n->kind,dir);
+  switch(n->kind){
+   case C_TYPE: return transportRef("id",src);  /* base type: no structure */
+   case C_TYPROD: {
+     Core *ta=transportFamily(n->a,dir,src); if(!ta) return NULL;
+     Core *tb=transportFamily(n->b,dir,src); if(!tb) return NULL;
+     int bx=newBinder("%typrod.x");
+     Core *x=transportVar(bx,src);
+     Core *pa=transportApply(transportRef("fst",src),x,src);
+     Core *pb=transportApply(transportRef("snd",src),x,src);
+     Core *pair=coreBinary(C_PAIR,transportApply(ta,pa,src),transportApply(tb,pb,src),src);
+     return transportLambda(bx,pair,src);
+   }
+   case C_TYSUM: {
+     Core *ta=transportFamily(n->a,dir,src); if(!ta) return NULL;
+     Core *tb=transportFamily(n->b,dir,src); if(!tb) return NULL;
+     int ba=newBinder("%tysum.a"), bb=newBinder("%tysum.b"), bs=newBinder("%tysum.s");
+     Core *brA=transportLambda(ba,transportApply(transportRef("inl",src),
+                transportApply(ta,transportVar(ba,src),src),src),src);
+     Core *brB=transportLambda(bb,transportApply(transportRef("inr",src),
+                transportApply(tb,transportVar(bb,src),src),src),src);
+     Core *cse=mkCore(C_CASE,src->line,src->col);
+     cse->a=brA; cse->b=brB; cse->c=transportVar(bs,src);
+     return transportLambda(bs,cse,src);
+   }
+   case C_TYARROW: {
+     /* (A -> B) transports contravariantly in A:  g y = tB (f (tA^op y)) */
+     Core *ta=transportFamily(n->a,-dir,src); if(!ta) return NULL;
+     Core *tb=transportFamily(n->b,dir,src);  if(!tb) return NULL;
+     int bf=newBinder("%tyarrow.f"), by=newBinder("%tyarrow.y");
+     Core *f=transportVar(bf,src), *y=transportVar(by,src);
+     Core *inner=transportApply(tb,
+                  transportApply(f,transportApply(ta,y,src),src),src);
+     return transportLambda(bf,transportLambda(by,inner,src),src);
+   }
+   case C_PATHAPP:
+     /* a nested universe path: transport along the sub-path itself */
+     return transportAlongPath(n->a,dir,src);
+   default: return NULL;
+  }
+}
+
 static Core *reducePathApplication(Core *e){
   Core *p=pathConstructor(e->a,0);
   if(p&&p->kind==C_REFL){
@@ -3133,30 +3270,49 @@ static Core *reducePathApplication(Core *e){
       return makeTypeValue(i&&i->kind==C_I1?pt->typeB:pt->typeA,e->line,e->col);
     }
   }
-  if(p&&p->kind==C_PATHLAM) return normaliseCore(coreBinary(C_APP,p->body,e->b,e));
+  if(p&&p->kind==C_PATHLAM){
+    Core *r=normaliseCore(coreBinary(C_APP,p->body,e->b,e));
+    if(r&&isTypeValueKind(r->kind)&&r->kind!=C_TYPE){
+      /* A structural type family applied at this interval point: evaluate
+         it to the type it denotes so that the result stays a plain value. */
+      int ok=0; Ty *ty=typeValueOfCore(r,&ok);
+      if(ok) return makeTypeValue(ty,e->line,e->col);
+    }
+    return r;
+  }
   if(!coreHasPathType(e->a)) return coreBinary(C_APP,e->a,e->b,e);
   return NULL;
 }
+/* Cubical reduction runs in two deterministic passes.  First every
+   `transport` application is reduced against the type families as written
+   (so an interval-dependent family is still interval-dependent and the
+   structural transport is built).  Then the type families themselves are
+   reduced: `p @ i0` of a universe path becomes the type value it denotes. */
+static int g_cubPass=0;   /* 0 = transport, 1 = path application */
 static void reduceCubicalCore(Core **slot){
   Core *e=*slot; if(!e) return;
-  if(e->kind==C_APP&&isCccTransport(e->a)&&pathIsRefl(e->b)){
-    Symbol *id=symFind("id");
-    if(id){
-      Core *r=mkCore(C_CONST,e->line,e->col); r->symIdx=symIndex(id); r->symName=xstrdup(id->name); r->type=e->type;
-      *slot=r; return;
-    }
+  if(e->kind==C_APP&&isCccTransport(e->a)){
+    /* transport along a computable (reflexive, constant or structural)
+       universe path becomes a morphism; opaque paths stay and are rejected
+       during code generation. */
+    Core *t=transportAlongPath(e->b,1,e);
+    if(t){ t->type=e->type; *slot=t; reduceCubicalCore(slot); return; }
   }
-  if(e->kind==C_PATHAPP){
+  if(g_cubPass==1&&e->kind==C_PATHAPP){
     Core *reduced=reducePathApplication(e);
     if(reduced){ *slot=reduced; reduceCubicalCore(slot); return; }
   }
   reduceCubicalCore(&e->a); reduceCubicalCore(&e->b); reduceCubicalCore(&e->c); reduceCubicalCore(&e->body);
 }
 static void reduceCubical(void){
-  for(int i=0;i<g_nSyms;i++) if(g_syms[i].coreBody){
-    if(g_syms[i].file) g_filename=g_syms[i].file;
-    reduceCubicalCore(&g_syms[i].coreBody);
+  for(int pass=0;pass<2;pass++){
+    g_cubPass=pass;
+    for(int i=0;i<g_nSyms;i++) if(g_syms[i].coreBody){
+      if(g_syms[i].file) g_filename=g_syms[i].file;
+      reduceCubicalCore(&g_syms[i].coreBody);
+    }
   }
+  g_cubPass=1;
 }
 static void compileCoreRaw(Core *e,SlotEnt *slots,int nslots){
   switch(e->kind){
@@ -3170,12 +3326,20 @@ static void compileCoreRaw(Core *e,SlotEnt *slots,int nslots){
      if(reduced){ compileCore(reduced,slots,nslots); return; }
      DIE(e->line,e->col,"cannot eliminate an opaque path at runtime; use a computable path constructor");
      return; }
-   case C_PATHLAM: case C_COMP: case C_REFL: case C_TYPE:
+   case C_TYPE:
+     DIE(e->line,e->col,"cannot emit a type value at runtime: type(...) values exist only for the checker and are erased");
+     return;
+   case C_PATHLAM: case C_COMP: case C_REFL:
      DIE(e->line,e->col,"cannot emit an opaque cubical value at runtime; reduce or erase it before code generation");
+     return;
+   case C_TYPROD: case C_TYSUM: case C_TYARROW:
+     DIE(e->line,e->col,"cannot emit a type value at runtime: typrod/tysum/tyarrow are compile-time only and must be reduced inside a cubical path");
      return;
    case C_ASM: ensureAsm(e); emit(" call __yuta_imm\n.dw %s\n",e->asmDataLabel); return;
    case C_LAM: compileLamCreation(e,slots,nslots); return;
    case C_CONST:
+     if(cccTypeFormerKind(e))
+       DIE(e->line,e->col,"cannot emit a type former at runtime: typrod/tysum/tyarrow are compile-time only and must be reduced inside a cubical path");
      emit(" call __yuta_imm\n.dw %s\n",cellLabel(e->symIdx));
      emit(" call __yuta_wordidx\n.dw 0\n"); /* acc = [cell] */
      return;

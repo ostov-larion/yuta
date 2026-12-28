@@ -1,0 +1,11 @@
+-- Stage C: structural type formers nest, and transport follows the family
+-- into every component.  Expected stdout: "9".
+theory TransportStructNestedCheck is
+  keep : bits[8] -> bits[8] = id;
+  q : Path U bits[8] bits[8] = refl;
+  p : Path U (bits[8] * (bits[8] + bits[8])) (bits[8] * (bits[8] + bits[8]))
+     = <i> typrod <type(bits[8]), tysum <q @ i, type(bits[8])>>;
+  t : (bits[8] * (bits[8] + bits[8])) -> (bits[8] * (bits[8] + bits[8]))
+     = transport ∘ p;
+  unpack : (bits[8] * (bits[8] + bits[8])) -> bits[8] = [keep, keep] ∘ snd;
+main is put ∘ <stdout ∘ tt, unpack ∘ apply ∘ <t, <utf-8|A|, inl ∘ utf-8|9|>>>

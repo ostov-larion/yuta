@@ -1,0 +1,11 @@
+-- Stage C: structural transport through a sum type.  The tag must survive
+-- (an inr stays inr: the left branch prints 'L', the right one 'R').
+-- Expected stdout: "R".
+theory TransportStructSumCheck is
+  constL : bits[8] -> bits[8] = utf-8|L| ∘ unit;
+  constR : bits[8] -> bits[8] = utf-8|R| ∘ unit;
+  q : Path U bits[8] bits[8] = refl;
+  p : Path U (bits[8] + bits[8]) (bits[8] + bits[8])
+     = <i> tysum <q @ i, type(bits[8])>;
+  t : (bits[8] + bits[8]) -> (bits[8] + bits[8]) = transport ∘ p;
+main is put ∘ <stdout ∘ tt, [constL, constR] ∘ t ∘ inr ∘ utf-8|7|>

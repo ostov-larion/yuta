@@ -1,0 +1,14 @@
+-- Stage C: structural universe paths over products.
+-- `ps` is a genuinely interval-dependent family (its first component is a
+-- nested path applied to the interval variable), so transport must rebuild
+-- the pair componentwise.  `pc` is the same product type written as a
+-- constant structural family.  Expected stdout: "BC".
+theory TransportStructProductCheck is
+  q : Path U bits[8] bits[8] = refl;
+  ps : Path U (bits[8] * bits[8]) (bits[8] * bits[8])
+     = <i> typrod <q @ i, type(bits[8])>;
+  pc : Path U (bits[8] * bits[8]) (bits[8] * bits[8])
+     = <i> typrod <type(bits[8]), type(bits[8])>;
+  ts : (bits[8] * bits[8]) -> (bits[8] * bits[8]) = transport ∘ ps;
+  tc : (bits[8] * bits[8]) -> (bits[8] * bits[8]) = transport ∘ pc;
+main is put ∘ <put ∘ <stdout ∘ tt, snd ∘ apply ∘ <ts, <utf-8|A|, utf-8|B|>>>, fst ∘ apply ∘ <tc, <utf-8|C|, utf-8|D|>>>
