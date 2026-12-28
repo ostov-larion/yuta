@@ -12,7 +12,7 @@ PASS=0; FAIL=0
 
 run_prog() { # name source expected_stdout [stdin_file]
   name=$1; src=$2; want=$3; stdin_file=${4:-/dev/null}
-  if ! timeout 10 $YUTA $LIB "$src" -o "$TMP/$name.asm" 2>"$TMP/$name.err"; then
+  if ! timeout 10 $YUTA $LIB ${EXTRA_LIBS:-} "$src" -o "$TMP/$name.asm" 2>"$TMP/$name.err"; then
     echo "FAIL $name (compile): $(head -1 "$TMP/$name.err")"; FAIL=$((FAIL+1)); return
   fi
   if ! timeout 10 $GASM "$TMP/$name.asm" -o "$TMP/$name" 2>"$TMP/$name.err"; then
@@ -63,6 +63,9 @@ impl Mix for x86_64 is
 main is put ∘ <stdout ∘ tt, [ #inc hex|2A| ] + hex|04|>
 YUEOF
 run_prog mixfix "$TMP/mixfix.yu" "/"
+EXTRA_LIBS="lib/nat.yu lib/nat-x86_64.yu"
+run_prog nat tests/nat-check.yu "YYYYYYYY"
+EXTRA_LIBS=""
 
 cat > "$TMP/recursive.yu" <<'YUEOF'
 theory Bad is
